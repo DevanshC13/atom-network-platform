@@ -53,6 +53,7 @@ import CertDashboard from './pages/Certification/CertDashboard'
 import CertChangeDetail from './pages/Certification/CertChangeDetail'
 import CertPartnerEntries from './pages/Certification/CertPartnerEntries'
 import CertConversation from './pages/Certification/CertConversation'
+import CertificationConsole from './pages/Certification/Console/New'
 
 const queryClient = new QueryClient({
   defaultOptions: {
@@ -107,6 +108,7 @@ export default function App() {
             <Route path="certification/changes/:crId"   element={<CertChangeDetail />} />
             <Route path="certification/partners"        element={<CertPartnerEntries />} />
             <Route path="certification/changes/:crId/conversation/:partnerId" element={<CertConversation />} />
+            <Route path="certification/new/*" element={<CertificationConsole />} />
             <Route path="admin/partners" element={<Partners />} />
             <Route path="admin/users" element={<UserManagement />} />
             <Route path="admin/product-knowledge" element={<ProductKnowledge />} />

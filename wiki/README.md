@@ -66,6 +66,7 @@ not started by the quickstart.
 | [Document generation](document-generation.md) | The `.docx` pipeline, and why planning precedes writing |
 | [Evaluation gate](evaluation-gate.md) | The four kinds of check between stages, cheapest first |
 | [The A2A wire](a2a-wire.md) | Generated wire code, the message vocabulary, and the mistake everyone makes |
+| [Certification console](new-cert-ui.md) | The new certification UI: its pages, its mock-data seam, and what live wiring needs |
 
 Each carries a **verified-at** stamp naming the alembic head and commit it was
 checked against. When the stamp no longer matches the tree, distrust the page —

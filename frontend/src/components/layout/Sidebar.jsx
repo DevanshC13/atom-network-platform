@@ -10,6 +10,7 @@ import {
   Sun, Moon, BookOpen, ScrollText, PanelLeftClose, PanelLeftOpen, Code2, Settings, FileText,
   Award, MessageSquare, BadgeCheck, BarChart3, Building2, Network, KeyRound, ShieldAlert,
   ListChecks, Activity, GitCompare, Send, Braces, Package, Server,
+  FolderTree, MessagesSquare, History, Sparkles,
 } from 'lucide-react'
 import { useAuth } from '../../hooks/useAuth'
 import { useTheme } from '../../context/useTheme'
@@ -20,6 +21,16 @@ import ActiveJobsTray from '../jobs/ActiveJobsTray'
 import ChangePasswordModal from '../common/ChangePasswordModal'
 import NotificationsBell from '../NotificationsBell'
 
+
+// The certification console (runs on built-in mock data for now) — sits above the existing Certification group.
+const certificationNewItems = [
+  { to: '/certification/new/rollout',    icon: Send,           label: 'Partner rollout' },
+  { to: '/certification/new',            icon: LayoutDashboard, label: 'Dashboard', end: true },
+  { to: '/certification/new/explorer',   icon: FolderTree,     label: 'Explorer'        },
+  { to: '/certification/new/messages',   icon: MessagesSquare, label: 'Messages'        },
+  { to: '/certification/new/test-cases', icon: BookOpen,       label: 'Test cases'      },
+  { to: '/certification/new/activity',   icon: History,        label: 'Activity'        },
+]
 
 const certificationItems = [
   { to: '/certification/dashboard',       icon: BarChart3,     label: 'CR Dashboard'    },
@@ -57,10 +68,11 @@ const adminItems = [
   { to: '/admin/logs',               icon: ScrollText, label: 'Logs' },
 ]
 
-function NavItem({ to, icon: Icon, label, collapsed, badge }) {
+function NavItem({ to, icon: Icon, label, collapsed, badge, end }) {
   return (
     <NavLink
       to={to}
+      end={end}
       title={collapsed ? label : undefined}
       style={({ isActive }) => ({
         display: 'flex',
@@ -231,10 +243,21 @@ export default function Sidebar() {
           <NavItem to="/escalations" icon={ShieldAlert} label="Escalations" collapsed={collapsed} />
         )}
 
+        {/* Certification - new (certification console) */}
+        {!collapsed && (
+          <div style={{ padding: '16px 12px 6px', fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '6px' }}>
+            <Sparkles size={10} /> Certification - new
+          </div>
+        )}
+        {collapsed && <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '10px 4px' }} />}
+        {certificationNewItems.map((item) => (
+          <NavItem key={item.to} {...item} collapsed={collapsed} />
+        ))}
+
         {/* Certification section */}
         {!collapsed && (
           <div style={{ padding: '16px 12px 6px', fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <Award size={10} /> Certification
+            <Award size={10} /> Certification (classic)
           </div>
         )}
         {collapsed && <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '10px 4px' }} />}
