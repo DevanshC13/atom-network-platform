@@ -21,7 +21,7 @@ import JumpTo from '../common/JumpTo'
 import { Pill } from '../common/ui'
 import { announce } from '../common/useDialogFocus'
 import { C, PV_SCOPE_CSS } from '../common/theme'
-import { LIVE } from '../common/source'
+import { LIVE, LIVE_FORCED, toggleLive } from '../common/source'
 import { getCert } from '../common/previewApi'
 import { BASE, EXPLORE, p, parseExplore } from './paths'
 import Dashboard from './Dashboard'
@@ -87,6 +87,11 @@ function Shell({ children }) {
           <div style={{ display: 'flex', alignItems: 'center', gap: 10 }}>
             <h1 ref={h1Ref} tabIndex={-1} style={{ margin: 0, fontSize: 20, fontWeight: 700, outline: 'none' }}>{heading}</h1>
             {LIVE ? <Pill color={C.green} title="Reading and writing the real backend">Live</Pill> : <Pill color={C.amber}>Mock data</Pill>}
+            {!LIVE_FORCED && <button type="button" onClick={toggleLive}
+              title={LIVE ? 'Go back to the built-in mock data' : 'Use the real backend where it is wired (Partner rollout); everything else stays on mock data'}
+              style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', fontSize: 12, color: 'var(--accent)', textDecoration: 'underline', textUnderlineOffset: 2 }}>
+              {LIVE ? 'Use mock data' : 'Use live data'}
+            </button>}
           </div>
           <div title={sub} style={{ fontSize: 12, color: 'var(--text-muted)', marginTop: 2, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>{sub}</div>
         </div>

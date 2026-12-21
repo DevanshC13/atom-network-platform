@@ -146,7 +146,7 @@ export function RolloutChange() {
             {r.partners > 0 && <><span>·</span><span title="Active = on this change, not counting partners that withdrew. Preparing = Assigned … Tested. Past bank testing = Ready for cert onwards (certifying, certified, live).">{n(r.partners)} active · {n(r.inRollout)} preparing · {n(r.inCertification)} past bank testing</span></>}
             {r.questions > 0 && <><span>·</span><LinkBtn onClick={() => set({ tab: 'negotiation', view: '' })}>{plural(r.questions, 'bank message')} to answer</LinkBtn></>}
             {r.blocked > 0 && <><span>·</span><LinkBtn style={{ color: C.red }} onClick={() => set({ tab: 'partners', status: 'blocked' })}>{r.blocked} partner{r.blocked === 1 ? '' : 's'} blocked</LinkBtn></>}
-            {!r.evalPassed && <><span>·</span><Pill color={C.amber} title="The Product Kit → Phase C quality check has not passed">Quality check not passed</Pill></>}
+            {r.evalPassed === false && <><span>·</span><Pill color={C.amber} title="The Product Kit → Phase C quality check has not passed">Quality check not passed</Pill></>}
           </div>
           {r.stage === 'round_open' && <div style={{ fontSize: 12, marginTop: 4, maxWidth: 760, ...muted }}>{windowRule(r)}</div>}
         </div>

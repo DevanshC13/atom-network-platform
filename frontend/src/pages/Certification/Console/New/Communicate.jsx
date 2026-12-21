@@ -147,7 +147,7 @@ function WhatStep({ m, version, latest, cloned, onVersion, items, setItems, avai
       </div>
       {m.whatChanged && <div style={{ fontSize: 12 }}><span style={muted}>What changed: </span>{m.whatChanged}</div>}
       {cloned && <ClonedNote version={version} />}
-      {!m.evalPassed && <div style={{ fontSize: 12, color: C.amber }}>The kit’s quality check has not passed. You can still send it.</div>}
+      {m.evalPassed === false && <div style={{ fontSize: 12, color: C.amber }}>The kit’s quality check has not passed. You can still send it.</div>}
       {groups.map(([g, list]) => (
         <div key={g}>
           <div style={{ fontSize: 11, fontWeight: 700, letterSpacing: '0.05em', textTransform: 'uppercase', marginBottom: 6, ...muted }}>{g}</div>
@@ -391,7 +391,7 @@ function SendStep({ crId, version, m, cloned, items, sel, sum, remove, onEdit })
         </section>
       </div>
       {d?.already > 0 && <div style={{ fontSize: 12, color: C.amber }}>{n(d.already)} already have v{version} and will receive it again.</div>}
-      {!m.evalPassed && <div style={{ fontSize: 12, color: C.amber }}>The kit’s quality check has not passed.</div>}
+      {m.evalPassed === false && <div style={{ fontSize: 12, color: C.amber }}>The kit’s quality check has not passed.</div>}
     </div>
   )
 }
