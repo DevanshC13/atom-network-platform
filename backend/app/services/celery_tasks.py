@@ -148,6 +148,12 @@ celery_app.conf.beat_schedule = {
         "task":     "cert.sweep_suite_joins",
         "schedule": 60.0,                         # 1 min — deadlines are minutes-scale
     },
+    # Index new negotiation messages for scoped retrieval. Also the recovery
+    # story: anything a crash or an embedding outage left unindexed is picked up.
+    "conversation-index-sweep": {
+        "task":     "rag.index_conversations",
+        "schedule": 60.0,                         # 1 min
+    },
     # A2A security hardening — daily key-age scan. Logs a
     # WARN for each partner whose api_key/jwt_signing_secret/signing_secret
     # was last rotated more than `partner_secret_max_age_days` ago.
@@ -222,6 +228,19 @@ def sweep_suite_joins_task(self):
     except Exception:  # noqa: BLE001 — a sweep crash must not kill the beat
         logger.exception("cert.sweep_suite_joins failed")
         return {"error": True}
+
+
+@celery_app.task(name="rag.index_conversations")
+def index_conversations_task(limit: int = 200):
+    """Index negotiation messages that have no knowledge document yet (rag/conversation_indexer.py)."""
+    from app.core.database import SessionLocal
+    from app.rag.conversation_indexer import reindex_missing
+
+    db = SessionLocal()
+    try:
+        return {"indexed": reindex_missing(db, limit)}
+    finally:
+        db.close()
 
 
 # ── A2A outbound delivery retry sweeper ────────────────────────────────────

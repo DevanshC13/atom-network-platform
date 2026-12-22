@@ -56,6 +56,9 @@ class DocCategory:
     # from knowledge_base/api_design_knowledge/.
     API_DESIGN_KNOWLEDGE = "api_design_knowledge"
 
+    # Negotiation messages, indexed per change and partner (rag/conversation_indexer.py).
+    CONVERSATION = "conversation"
+
 
 # All code-source categories. Code-change retrieval (and any
 # future code-aware agent) should filter by this tuple, not JAVA_SOURCE
