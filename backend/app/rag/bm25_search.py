@@ -38,6 +38,7 @@ from sqlalchemy.orm import Session
 
 from app.core.config import settings
 from app.models.document_chunk import DocumentChunk
+from app.rag.scope import RetrievalScope, allowed_ids, scope_sql
 
 logger = logging.getLogger(__name__)
 
@@ -223,7 +224,9 @@ def _tsv_config_name() -> str:
     return name
 
 
-def _search_tsvector(db: Session, query: str, top_k: int) -> list[tuple[str, float]]:
+def _search_tsvector(
+    db: Session, query: str, top_k: int, scope: RetrievalScope | None = None,
+) -> list[tuple[str, float]]:
     """Run BM25-equivalent ranking via Postgres `ts_rank_cd`.
 
     `plainto_tsquery` is robust to user-supplied input — it ignores
@@ -240,17 +243,20 @@ def _search_tsvector(db: Session, query: str, top_k: int) -> list[tuple[str, flo
     if not query or not query.strip():
         return []
     cfg = _tsv_config_name()
+    params: dict = {"q": query, "top_k": top_k}
+    scope_filter = scope_sql(scope, params)
     sql = text(f"""
         SELECT id,
                ts_rank_cd(content_tsv, plainto_tsquery('{cfg}', :q)) AS score
         FROM document_chunks
         WHERE content_tsv @@ plainto_tsquery('{cfg}', :q)
           AND (deprecated IS NOT TRUE)
+          {scope_filter}
         ORDER BY score DESC
         LIMIT :top_k
     """)
     try:
-        rows = db.execute(sql, {"q": query, "top_k": top_k}).fetchall()
+        rows = db.execute(sql, params).fetchall()
     except Exception as e:
         # If the column / index isn't there (migration not applied yet on
         # an env that flipped the flag), OR the config name doesn't exist
@@ -259,17 +265,18 @@ def _search_tsvector(db: Session, query: str, top_k: int) -> list[tuple[str, flo
         if cfg != "english":
             # Auto-retry once with the safe default so a misconfigured env
             # doesn't lose retrieval entirely.
-            sql_fallback = text("""
+            sql_fallback = text(f"""
                 SELECT id,
                        ts_rank_cd(content_tsv, plainto_tsquery('english', :q)) AS score
                 FROM document_chunks
                 WHERE content_tsv @@ plainto_tsquery('english', :q)
                   AND (deprecated IS NOT TRUE)
+                  {scope_filter}
                 ORDER BY score DESC
                 LIMIT :top_k
             """)
             try:
-                rows = db.execute(sql_fallback, {"q": query, "top_k": top_k}).fetchall()
+                rows = db.execute(sql_fallback, params).fetchall()
             except Exception as e2:
                 logger.warning("english fallback also failed: %s", e2)
                 return []
@@ -334,10 +341,14 @@ def ensure_fresh(db: Session) -> bool:
     return _ensure_fresh_rank_bm25(db)
 
 
-def search(query: str, top_k: int = 10, db: Session | None = None) -> list[tuple[str, float]]:
+def search(
+    query: str, top_k: int = 10, db: Session | None = None, scope: RetrievalScope | None = None,
+) -> list[tuple[str, float]]:
     """Return [(chunk_id, score)] sorted by descending score.
 
-    The tsvector backend requires `db`; the rank_bm25 backend ignores it.
+    The tsvector backend requires `db`. The rank_bm25 backend needs it only
+    for a `scope`; without one it searches the whole in-memory index, and
+    hybrid hydration drops partner-scoped hits (see app/rag/scope.py).
     Callers that don't have a session can pass None — the rank_bm25 path
     works without; the tsvector path returns [] with a warning.
     """
@@ -346,5 +357,26 @@ def search(query: str, top_k: int = 10, db: Session | None = None) -> list[tuple
         if db is None:
             logger.warning("tsvector backend requires a Session; returning []")
             return []
-        return _search_tsvector(db, query, top_k)
-    return _search_rank_bm25(query, top_k)
+        return _search_tsvector(db, query, top_k, scope)
+    if scope is None or db is None:
+        return _search_rank_bm25(query, top_k)
+    return _search_rank_bm25_scoped(db, query, top_k, scope)
+
+
+_SCOPE_PAGE = 500
+
+
+def _search_rank_bm25_scoped(
+    db: Session, query: str, top_k: int, scope: RetrievalScope,
+) -> list[tuple[str, float]]:
+    """The in-memory index has no scope columns: walk its ranking in pages and
+    keep in-scope hits, so a narrow scope is not starved by out-of-scope ones."""
+    ranked = _search_rank_bm25(query, size())
+    kept: list[tuple[str, float]] = []
+    for start in range(0, len(ranked), _SCOPE_PAGE):
+        page = ranked[start:start + _SCOPE_PAGE]
+        ok = allowed_ids(db, [chunk_id for chunk_id, _ in page], scope)
+        kept += [hit for hit in page if hit[0] in ok]
+        if len(kept) >= top_k:
+            break
+    return kept[:top_k]

@@ -34,6 +34,7 @@ from app.models.document_chunk import DocCategory
 from app.rag import bm25_search
 from app.rag.bm25_search import tokenize
 from app.rag.embeddings import embed_query, EMBEDDING_DIM
+from app.rag.scope import RetrievalScope, scope_sql
 
 logger = logging.getLogger(__name__)
 
@@ -53,6 +54,7 @@ def _dense_search(
     db: Session,
     top_k: int,
     categories: list[DocCategory] | None,
+    scope: RetrievalScope | None = None,
 ) -> list[dict]:
     """pgvector cosine similarity search — unfiltered by score."""
     query_vec = embed_query(query)
@@ -75,6 +77,7 @@ def _dense_search(
         cat_filter = f"AND doc_category IN ({placeholders})"
         for i, cat in enumerate(categories):
             params[f"cat{i}"] = cat.value if hasattr(cat, "value") else str(cat)
+    scope_filter = scope_sql(scope, params)
 
     sql = text(f"""
         SELECT
@@ -89,6 +92,7 @@ def _dense_search(
         WHERE embedding IS NOT NULL
           AND (deprecated IS NOT TRUE)
         {cat_filter}
+        {scope_filter}
         ORDER BY embedding <=> CAST(:vec_literal AS vector({EMBEDDING_DIM}))
         LIMIT :top_k
     """)
@@ -111,17 +115,21 @@ def _dense_search(
     ]
 
 
-def _hydrate_chunks(db: Session, chunk_ids: list[str]) -> dict[str, dict]:
+def _hydrate_chunks(
+    db: Session, chunk_ids: list[str], scope: RetrievalScope | None = None,
+) -> dict[str, dict]:
     """Fetch full chunk rows by id in one query. Returns {id: chunk_dict}."""
     if not chunk_ids:
         return {}
-    sql = text("""
+    params: dict = {"ids": chunk_ids}
+    sql = text(f"""
         SELECT id, source_file, doc_category, content, chunk_index, parent_symbol_id
         FROM document_chunks
         WHERE id = ANY(:ids)
           AND (deprecated IS NOT TRUE)
+          {scope_sql(scope, params)}
     """)
-    rows = db.execute(sql, {"ids": chunk_ids}).fetchall()
+    rows = db.execute(sql, params).fetchall()
     return {
         row.id: {
             "id":                row.id,
@@ -185,6 +193,7 @@ def hybrid_retrieve(
     categories: list[DocCategory] | None = None,
     *,
     apply_overlap_filter: bool = True,
+    scope: RetrievalScope | None = None,
 ) -> list[dict]:
     """Run dense + sparse search in parallel, fuse with RRF, return top_k."""
     if not query or not query.strip():
@@ -197,14 +206,14 @@ def hybrid_retrieve(
         logger.debug("bm25 ensure_fresh check failed (continuing): %s", e)
 
     # 1. Dense
-    dense_results = _dense_search(query, db, DENSE_CANDIDATES, categories)
+    dense_results = _dense_search(query, db, DENSE_CANDIDATES, categories, scope)
 
     # 2. Sparse (BM25 over the entire corpus — category filter applied post-fuse)
-    # Pass `db` so the tsvector backend can run its Postgres query;
-    # the legacy rank_bm25 backend ignores the kwarg.
+    # Pass `db` so the tsvector backend can run its Postgres query; the legacy
+    # rank_bm25 backend uses it only to apply a scope.
     sparse_pairs: list[tuple[str, float]] = []
     if bm25_search.is_ready(db):
-        sparse_pairs = bm25_search.search(query, top_k=SPARSE_CANDIDATES, db=db)
+        sparse_pairs = bm25_search.search(query, top_k=SPARSE_CANDIDATES, db=db, scope=scope)
 
     # 3. RRF fusion — accumulate per-chunk scores
     rrf_scores: dict[str, float] = defaultdict(float)
@@ -228,7 +237,7 @@ def hybrid_retrieve(
     # 4. Hydrate + assemble result rows
     already_hydrated = {c["id"]: c for c in dense_results}
     missing_ids = [cid for cid in rrf_scores if cid not in already_hydrated]
-    extra = _hydrate_chunks(db, missing_ids)
+    extra = _hydrate_chunks(db, missing_ids, scope)
 
     fused: list[dict] = []
     for chunk_id, score in rrf_scores.items():

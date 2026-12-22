@@ -58,7 +58,7 @@ def test_parallel_runs_all_variants(monkeypatch):
     seen_sessions: list[int] = []
     lock = threading.Lock()
 
-    def fake_retrieve(query, db, top_k, categories):
+    def fake_retrieve(query, db, top_k, categories, scope=None):
         with lock:
             seen_variants.append(query)
             seen_sessions.append(db.idx)
@@ -73,7 +73,7 @@ def test_parallel_runs_all_variants(monkeypatch):
 
 
 def test_parallel_swallows_per_variant_exceptions(monkeypatch):
-    def fake_retrieve(query, db, top_k, categories):
+    def fake_retrieve(query, db, top_k, categories, scope=None):
         if query == "boom":
             raise RuntimeError("synthetic")
         return [{"id": f"chunk-{query}", "score": 1.0}]
@@ -100,7 +100,7 @@ def test_parallel_returns_empty_when_session_local_unavailable(monkeypatch):
 def test_serial_still_works_when_flag_off(monkeypatch):
     seen = []
 
-    def fake_retrieve(query, db, top_k, categories):
+    def fake_retrieve(query, db, top_k, categories, scope=None):
         seen.append(query)
         return [{"id": f"c-{query}", "score": 1.0}]
 

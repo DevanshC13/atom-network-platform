@@ -22,6 +22,7 @@ from sqlalchemy.orm import Session
 from app.core.config import settings
 from app.models.document_chunk import DocCategory
 from app.rag.hybrid_search import RRF_K, _dedup_by_parent_symbol, hybrid_retrieve
+from app.rag.scope import RetrievalScope, allowed_ids
 
 logger = logging.getLogger(__name__)
 
@@ -33,6 +34,7 @@ def retrieve(
     categories: list[DocCategory] | None = None,
     min_score: float = 0.0,   # kept for API compatibility — no longer a hard gate
     use_reranker: bool | None = None,
+    scope: RetrievalScope | None = None,
 ) -> list[dict]:
     """Return top_k most relevant chunks via hybrid search (+ optional multi-pass).
 
@@ -45,6 +47,8 @@ def retrieve(
                     Hybrid scoring is RRF (different scale); we now apply a
                     token-overlap post-filter inside hybrid_retrieve instead.
                     If you need a hard score floor, pass >0 here.
+        scope:      Which change / partner the caller acts for (app/rag/scope.py).
+                    Build it from the authenticated route, never from input.
 
     Returns:
         List of dicts: id, source_file, doc_category, content, chunk_index,
@@ -59,9 +63,9 @@ def retrieve(
     retrieval_k = top_k * 5 if rerank_on else top_k
 
     if settings.use_query_understanding:
-        results = _multi_pass_retrieve(query, db, top_k=retrieval_k, categories=categories)
+        results = _multi_pass_retrieve(query, db, top_k=retrieval_k, categories=categories, scope=scope)
     else:
-        results = hybrid_retrieve(query, db, top_k=retrieval_k, categories=categories)
+        results = hybrid_retrieve(query, db, top_k=retrieval_k, categories=categories, scope=scope)
 
     # When the graph-retrieval flag is on, run graph_retrieve
     # as an extra pass and RRF-fuse it with the primary ranking. Fail-open:
@@ -72,6 +76,7 @@ def retrieve(
             graph_results = graph_retriever.graph_retrieve(
                 query, db, top_k=retrieval_k,
             )
+            graph_results = _within(graph_results, db, categories, scope)
         except Exception as e:
             logger.warning("graph_retrieve failed, skipping graph fusion: %s", e)
             graph_results = []
@@ -113,7 +118,7 @@ def retrieve(
         and results
     ):
         try:
-            extras = _expand_top_k_neighbors(results, db)
+            extras = _within(_expand_top_k_neighbors(results, db), db, categories, scope)
             if extras:
                 results = list(results) + extras
         except Exception as e:
@@ -129,6 +134,7 @@ def _multi_pass_retrieve(
     db: Session,
     top_k: int,
     categories: list[DocCategory] | None,
+    scope: RetrievalScope | None = None,
 ) -> list[dict]:
     """Enrich the query, run hybrid_retrieve for each variant, fuse via RRF.
 
@@ -149,7 +155,7 @@ def _multi_pass_retrieve(
     variants = enriched.variants_for_retrieval()
     if len(variants) <= 1:
         logger.debug("Multi-pass: only the raw query (enrichment yielded nothing extra)")
-        return hybrid_retrieve(query, db, top_k=top_k, categories=categories)
+        return hybrid_retrieve(query, db, top_k=top_k, categories=categories, scope=scope)
 
     logger.info(
         "Multi-pass retrieve: %d variants (raw + %d enriched) top_k=%d",
@@ -160,14 +166,14 @@ def _multi_pass_retrieve(
     per_pass_k = max(top_k * 2, 10)
 
     if bool(getattr(settings, "use_parallel_multi_pass", True)):
-        rankings = _run_variants_parallel(variants, per_pass_k, categories)
+        rankings = _run_variants_parallel(variants, per_pass_k, categories, scope)
     else:
-        rankings = _run_variants_serial(variants, db, per_pass_k, categories)
+        rankings = _run_variants_serial(variants, db, per_pass_k, categories, scope)
 
     if not rankings:
         # All variants threw. Final fallback: try the raw query directly.
         logger.warning("All multi-pass variants failed, falling back to raw query")
-        return hybrid_retrieve(query, db, top_k=top_k, categories=categories)
+        return hybrid_retrieve(query, db, top_k=top_k, categories=categories, scope=scope)
 
     return _rrf_fuse_passes(rankings, top_k=top_k)
 
@@ -177,13 +183,14 @@ def _run_variants_serial(
     db: Session,
     per_pass_k: int,
     categories: list[DocCategory] | None,
+    scope: RetrievalScope | None = None,
 ) -> list[list[dict]]:
     """Legacy sequential variant loop. Each variant reuses the caller's
     session — safe because there's only one thread at a time."""
     rankings: list[list[dict]] = []
     for i, variant in enumerate(variants):
         try:
-            ranked = hybrid_retrieve(variant, db, top_k=per_pass_k, categories=categories)
+            ranked = hybrid_retrieve(variant, db, top_k=per_pass_k, categories=categories, scope=scope)
         except Exception as e:
             logger.warning(
                 "Multi-pass variant %d (%r) failed, skipping: %s",
@@ -198,6 +205,7 @@ def _run_variants_parallel(
     variants: list[str],
     per_pass_k: int,
     categories: list[DocCategory] | None,
+    scope: RetrievalScope | None = None,
 ) -> list[list[dict]]:
     """Parallel variant execution.
 
@@ -230,7 +238,7 @@ def _run_variants_parallel(
         local_db = SessionLocal()
         try:
             return hybrid_retrieve(
-                variant, local_db, top_k=per_pass_k, categories=categories,
+                variant, local_db, top_k=per_pass_k, categories=categories, scope=scope,
             )
         finally:
             try:
@@ -253,6 +261,24 @@ def _run_variants_parallel(
                 rankings[i] = None
 
     return [r for r in rankings if r is not None]
+
+
+def _within(
+    rows: list[dict],
+    db: Session,
+    categories: list[DocCategory] | None,
+    scope: RetrievalScope | None,
+) -> list[dict]:
+    """Apply the category filter and scope to a pass that does neither itself
+    (graph, 1-hop). With no scope there is nothing partner-scoped to drop: these
+    passes reach chunks through code-symbol edges, which conversation chunks lack."""
+    if categories:
+        wanted = {c.value if hasattr(c, "value") else str(c) for c in categories}
+        rows = [r for r in rows if r.get("doc_category") in wanted]
+    if scope is not None and rows:
+        ok = allowed_ids(db, [r["id"] for r in rows], scope)
+        rows = [r for r in rows if r["id"] in ok]
+    return rows
 
 
 def _rrf_fuse_passes(rankings: list[list[dict]], top_k: int) -> list[dict]:
