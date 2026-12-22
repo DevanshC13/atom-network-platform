@@ -661,6 +661,13 @@ async def decide_cluster(
             cp.resolved_by = current_user.id
             affected_cps.append(cp)
 
+    # The same resolution event a single accept / reject records, so a decision
+    # taken for the whole cluster still shows in each partner's thread.
+    from app.services.negotiation_service import record_linked_message
+    for cp in affected_cps:
+        record_linked_message(db, change_request_id=cp.change_request_id, partner_id=cp.partner_id,
+                              role="po_approved", content=resolution_text, event_kind="resolution",
+                              counter_proposal_id=cp.id, approved_by=current_user.id)
     db.commit()
 
     # Notify each affected partner of the decision via A2A so their

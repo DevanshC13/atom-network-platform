@@ -36,6 +36,7 @@ from app.models.base import generate_uuid, utcnow
 from app.agents.cert_triage import triage_failed_tests
 from app.services.a2a_client import send_task_to_partner  # certification sends only
 from app.services.partner_dispatch import notify_partner
+from app.services.negotiation_service import get_or_create_thread
 from app.services.assignment_status import set_status
 from app.services.product_kit_query import latest_kit_doc
 from app.agents.negotiation import draft_negotiation_response
@@ -679,7 +680,7 @@ def get_negotiation_thread(
         msgs = db.scalars(
             select(NegotiationMessage)
             .where(NegotiationMessage.thread_id == thread.id)
-            .order_by(NegotiationMessage.created_at)
+            .order_by(NegotiationMessage.seq, NegotiationMessage.created_at)
         ).all()
 
     # For the chat UI to tag counter-proposals, fetch all inbound
@@ -702,23 +703,18 @@ def get_negotiation_thread(
         .order_by(A2AMessage.created_at)
     ).all()
     a2a_rows = [r for r in _query_rows if _query_row_in_channel(r, kind)]
+    a2a_by_id = {r.id: r for r in _query_rows}
 
-    def _kind_for(m_created_at):
-        """Find the most recent A2A query row whose row pre-dates this
-        partner thread message and return its payload.message_kind
-        (e.g. 'COUNTER_PROPOSAL'). Returns None if no A2A row matches.
-
-        Match-by-ordering rather than match-by-timestamp-window: the
-        gap between partner-sends-query and the Authority-clicks-Generate-AI
-        can be hours in real-world use, so a tight time window misses.
-        Each NegotiationMessage is created from the latest pending A2A
-        row, so the most recent A2A row that pre-dates the thread row
-        is the right pairing.
-        """
-        candidates = [r for r in a2a_rows if r.created_at <= m_created_at]
-        if not candidates:
-            return None
-        latest = max(candidates, key=lambda r: r.created_at)
+    def _kind_for(m):
+        """payload.message_kind (e.g. 'COUNTER_PROPOSAL') of the A2A row this
+        partner message came from: the linked row, or for rows written before
+        the link existed, the latest A2A query that pre-dates the message."""
+        latest = a2a_by_id.get(m.a2a_message_id)
+        if latest is None:
+            candidates = [r for r in a2a_rows if r.created_at <= m.created_at]
+            if not candidates:
+                return None
+            latest = max(candidates, key=lambda r: r.created_at)
         raw = latest.payload or {}
         inner = raw.get("payload") if isinstance(raw.get("payload"), dict) else raw
         return inner.get("message_kind")
@@ -784,7 +780,7 @@ def get_negotiation_thread(
             "approved_by": m.approved_by,
             "created_at": m.created_at.isoformat(),
             "message_kind": (
-                _kind_for(m.created_at) if base_role == "partner" else None
+                _kind_for(m) if base_role == "partner" else None
             ),
         }
         if m.event_kind == "proposal" and m.counter_proposal_id:
@@ -973,32 +969,14 @@ async def receive_partner_query(change_id: str, partner_id: str, db: DbDep, _: C
     if not cr:
         raise HTTPException(status_code=404, detail="Change request not found")
 
-    # Get or create thread
-    thread = db.scalars(
-        select(NegotiationThread).where(
-            NegotiationThread.change_request_id == change_id,
-            NegotiationThread.partner_id == partner_id,
-        )
-    ).first()
-
-    if not thread:
-        thread = NegotiationThread(
-            id=generate_uuid(),
-            change_request_id=change_id,
-            partner_id=partner_id,
-            status=ThreadStatus.OPEN,
-        )
-        db.add(thread)
-        db.commit()
-        db.refresh(thread)
-
-    # Save partner query
+    thread = get_or_create_thread(db, change_id, partner_id, "general")
     partner_msg = NegotiationMessage(
         id=generate_uuid(),
         thread_id=thread.id,
         role=NegotiationRole.PARTNER,
         content=query_text,
         correlation_id=query_correlation_id,
+        a2a_message_id=pending_query.id,
     )
     db.add(partner_msg)
     db.commit()
@@ -1073,24 +1051,7 @@ async def approve_and_respond(
     if kind not in ("general", "cert", "blocker"):
         kind = "general"
 
-    thread = db.scalars(
-        select(NegotiationThread).where(
-            NegotiationThread.change_request_id == change_id,
-            NegotiationThread.partner_id == partner_id,
-            NegotiationThread.kind == kind,
-        )
-    ).first()
-
-    if not thread:
-        thread = NegotiationThread(
-            id=generate_uuid(),
-            change_request_id=change_id,
-            partner_id=partner_id,
-            kind=kind,
-            status=ThreadStatus.OPEN,
-        )
-        db.add(thread)
-        db.flush()
+    thread = get_or_create_thread(db, change_id, partner_id, kind)
 
     approved_msg = NegotiationMessage(
         id=generate_uuid(),

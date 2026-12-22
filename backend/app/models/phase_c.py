@@ -23,9 +23,9 @@ from datetime import datetime
 
 from sqlalchemy import (
     String, Text, Integer, Boolean, Float, DateTime, JSON, ForeignKey, Enum, Index,
-    UniqueConstraint,
+    UniqueConstraint, event, func, select,
 )
-from sqlalchemy.orm import mapped_column, Mapped, relationship
+from sqlalchemy.orm import Session, mapped_column, Mapped, relationship
 from app.core.database import Base
 from app.core.encrypted_type import EncryptedSecret
 from app.models.base import TimestampMixin, generate_uuid, utcnow
@@ -732,6 +732,68 @@ class NegotiationMessage(Base):
     thread: Mapped["NegotiationThread"] = relationship(back_populates="messages")
 
     __table_args__ = (UniqueConstraint("thread_id", "seq", name="uq_negotiation_messages_thread_seq"),)
+
+
+_DIRECTION_BY_ROLE = {"partner": "inbound", "po_approved": "outbound", "ai_draft": "internal"}
+
+
+def _role_value(m: NegotiationMessage) -> str:
+    return m.role.value if hasattr(m.role, "value") else m.role
+
+
+@event.listens_for(Session, "before_flush")
+def _fill_conversation_log(session, _flush_context, _instances) -> None:
+    """Fill the conversation-log columns of every new message, whoever wrote it.
+
+    Done at flush rather than in each writer so no writer can skip it:
+    `direction` and `author_user_id` from role / approver; `seq` as the next
+    number in the thread, under a row lock on the thread so concurrent writers
+    cannot take the same one; `reply_to_id` / `draft_of_id` from the query's
+    correlation id (or the counter-proposal) the message belongs to.
+    """
+    new = [o for o in session.new if isinstance(o, NegotiationMessage)]
+    if not new:
+        return
+    conn = session.connection()
+    for m in new:
+        if m.id is None:
+            m.id = generate_uuid()
+        if m.thread_id is None and m.thread is not None:
+            m.thread.id = m.thread.id or generate_uuid()
+            m.thread_id = m.thread.id
+        m.direction = m.direction or _DIRECTION_BY_ROLE.get(_role_value(m), "internal")
+        m.author_user_id = m.author_user_id or m.approved_by
+
+    for thread_id in {m.thread_id for m in new if m.seq is None}:
+        conn.execute(select(NegotiationThread.id).where(NegotiationThread.id == thread_id).with_for_update())
+        top = conn.execute(select(func.max(NegotiationMessage.seq))
+                           .where(NegotiationMessage.thread_id == thread_id)).scalar() or 0
+        for m in new:
+            if m.thread_id == thread_id and m.seq is None:
+                top += 1
+                m.seq = top
+
+    def latest(m, role, column, value):
+        for other in reversed(new):
+            if other is not m and other.thread_id == m.thread_id and _role_value(other) == role.value \
+                    and getattr(other, column) == value:
+                return other.id
+        col = getattr(NegotiationMessage, column)
+        return conn.execute(select(NegotiationMessage.id).where(
+            NegotiationMessage.thread_id == m.thread_id, NegotiationMessage.role == role, col == value,
+        ).order_by(NegotiationMessage.seq.desc()).limit(1)).scalar()
+
+    for m in new:
+        role = _role_value(m)
+        if role not in ("ai_draft", "po_approved"):
+            continue
+        column, value = (("correlation_id", m.correlation_id) if m.correlation_id
+                         else ("counter_proposal_id", m.counter_proposal_id))
+        if value is None:
+            continue
+        m.reply_to_id = m.reply_to_id or latest(m, NegotiationRole.PARTNER, column, value)
+        if role == "po_approved" and column == "correlation_id":
+            m.draft_of_id = m.draft_of_id or latest(m, NegotiationRole.AI_DRAFT, column, value)
 
 
 class CounterProposal(Base):

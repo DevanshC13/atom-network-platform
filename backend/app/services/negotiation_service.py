@@ -13,6 +13,7 @@ for thread creation, context assembly, and draft persistence.
 import logging
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
 from app.agents.negotiation import draft_negotiation_response
@@ -91,27 +92,10 @@ async def generate_ai_draft_for_query(
             logger.warning("Auto-draft: change %s not found", change_id)
             return None
 
-        # Get or create thread — partitioned by kind so general / cert
-        # have strictly separate thread rows even on the same (change,
-        # partner) pair.
-        thread = db.scalars(
-            select(NegotiationThread).where(
-                NegotiationThread.change_request_id == change_id,
-                NegotiationThread.partner_id == partner_id,
-                NegotiationThread.kind == thread_kind,
-            )
-        ).first()
-        if not thread:
-            thread = NegotiationThread(
-                id=generate_uuid(),
-                change_request_id=change_id,
-                partner_id=partner_id,
-                kind=thread_kind,
-                status=ThreadStatus.OPEN,
-            )
-            db.add(thread)
-            db.commit()
-            db.refresh(thread)
+        # Partitioned by kind so general / cert have strictly separate thread
+        # rows even on the same (change, partner) pair.
+        thread = get_or_create_thread(db, change_id, partner_id, kind=thread_kind)
+        db.commit()
 
         # Idempotency: prefer matching by the partner's correlation_id when
         # it's present (the protocol-correct key — survives whitespace /
@@ -151,6 +135,7 @@ async def generate_ai_draft_for_query(
             role=NegotiationRole.PARTNER,
             content=query_text,
             correlation_id=correlation_id,
+            a2a_message_id=msg.id,
         )
         db.add(partner_msg)
         db.commit()
@@ -301,6 +286,7 @@ def record_partner_query(
                 role=NegotiationRole.PARTNER,
                 content=query_text,
                 correlation_id=correlation_id,
+                a2a_message_id=message.id,
             ))
             db.commit()
         return thread
@@ -327,29 +313,29 @@ def get_or_create_thread(
     partner_id: str,
     kind: str = "general",
 ) -> NegotiationThread:
-    """Get the (change, partner, kind) thread, creating one if absent.
+    """Get the (change, partner, kind) thread, creating one if absent. Flushes.
 
-    Used by the dual-write helpers below — a counter or blocker may
-    arrive before the partner has sent any Q&A on this change, so the
-    thread row may not exist yet.
+    The one place threads are created. A counter or blocker may arrive before
+    the partner has sent any Q&A on this change, so the thread may not exist
+    yet. Two writers racing to create it both pass the lookup; the unique
+    (change, partner, kind) constraint rejects the second insert inside a
+    savepoint, and that writer re-reads the winner's row.
     """
-    thread = db.scalars(
-        select(NegotiationThread).where(
-            NegotiationThread.change_request_id == change_request_id,
-            NegotiationThread.partner_id == partner_id,
-            NegotiationThread.kind == kind,
-        )
-    ).first()
-    if thread is None:
-        thread = NegotiationThread(
-            id=generate_uuid(),
-            change_request_id=change_request_id,
-            partner_id=partner_id,
-            kind=kind,
-            status=ThreadStatus.OPEN,
-        )
-        db.add(thread)
-        db.flush()
+    query = select(NegotiationThread).where(
+        NegotiationThread.change_request_id == change_request_id,
+        NegotiationThread.partner_id == partner_id,
+        NegotiationThread.kind == kind,
+    )
+    thread = db.scalars(query).first()
+    if thread is not None:
+        return thread
+    try:
+        with db.begin_nested():
+            thread = NegotiationThread(id=generate_uuid(), change_request_id=change_request_id,
+                                       partner_id=partner_id, kind=kind, status=ThreadStatus.OPEN)
+            db.add(thread)
+    except IntegrityError:
+        thread = db.scalars(query).one()
     return thread
 
 
@@ -366,6 +352,7 @@ def record_linked_message(
     approved_by: str | None = None,
     correlation_id: str | None = None,
     thread_kind: str = "general",
+    a2a_message_id: str | None = None,
 ) -> NegotiationMessage | None:
     """Create a NegotiationMessage row linked to a CP or Blocker.
 
@@ -388,6 +375,7 @@ def record_linked_message(
         counter_proposal_id=counter_proposal_id,
         blocker_id=blocker_id,
         event_kind=event_kind,
+        a2a_message_id=a2a_message_id,
     )
     db.add(msg)
     db.flush()

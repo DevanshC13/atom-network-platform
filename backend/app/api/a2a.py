@@ -315,8 +315,8 @@ def list_all_threads(db: DbDep, _: CurrentUser, kind: str | None = None):
     all change–partner combinations manually.
 
     Args:
-        kind: Optional channel filter — 'general' or 'cert'. Omit to
-              return all kinds. Frontend segment control passes this
+        kind: Optional channel filter — 'general', 'cert' or 'blocker'. Omit
+              to return all kinds. Frontend segment control passes this
               through so each tab sees only its own channel's threads.
     """
     from sqlalchemy.orm import selectinload
@@ -336,7 +336,7 @@ def list_all_threads(db: DbDep, _: CurrentUser, kind: str | None = None):
     # ids referenced — collapsing 1+3N into a constant 3 queries regardless
     # of N. Reference: P6 "avoidance of chatty access and N+1 queries".
     q = select(NegotiationThread).options(selectinload(NegotiationThread.messages))
-    if kind in ("general", "cert"):
+    if kind in ("general", "cert", "blocker"):
         q = q.where(NegotiationThread.kind == kind)
     threads = db.scalars(q).all()
     result = []
@@ -360,7 +360,7 @@ def list_all_threads(db: DbDep, _: CurrentUser, kind: str | None = None):
         if not cr or not partner:
             continue
 
-        msgs = sorted(t.messages, key=lambda m: m.created_at)
+        msgs = sorted(t.messages, key=lambda m: (m.seq is None, m.seq or 0, m.created_at))
 
         # Unread = partner messages with NO PO-approved reply after them.
         # Naive count-difference (len(partner) - len(approved)) is wrong
