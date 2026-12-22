@@ -117,6 +117,11 @@ export default function Communicate() {
           <span style={{ marginLeft: 'auto', fontSize: 12, ...muted }}>
             {step === 1 ? plural(items.size, 'item') : ''}
           </span>
+          {step === 3 && ship.isError && (
+            <span role="alert" style={{ display: 'inline-flex', alignItems: 'center', gap: 6, fontSize: 12, color: C.red }}>
+              <AlertTriangle size={13} aria-hidden /> Not sent: {ship.error.message}
+            </span>
+          )}
           {step < 3
             ? <Btn variant="primary" disabled={!canNext} onClick={() => setStep(step + 1)}>{nextLabel}</Btn>
             : <Btn variant="primary" disabled={ship.isPending || !sel.ids.length} onClick={() => ship.mutate(sel.ids)}>Send v{version} to {plural(sel.ids.length, 'partner')}</Btn>}
