@@ -84,6 +84,15 @@ CHUNK_SIZE = 800        # kept for backward compatibility with callers importing
 CHUNK_OVERLAP = 100     # kept for backward compatibility with callers importing it
 BATCH_SIZE = 32
 
+# Documents uploaded through the API have no file under knowledge_base/, so their
+# source_file lives under this prefix and the orphan sweep leaves them alone.
+UPLOAD_PREFIX = "uploads/"
+
+
+def upload_source_file(category: str, filename: str) -> str:
+    """The source_file key of an uploaded document: unique per category and name."""
+    return f"{UPLOAD_PREFIX}{category}/{Path(filename).name}"
+
 
 def parse_file(path: Path) -> str | None:
     """Backward-compat helper used by older upload code paths.
@@ -344,17 +353,18 @@ def ingest_all(db: Session, force: bool = False) -> dict:
         for row in (
             db.query(DocumentChunk.source_file)
             .filter(DocumentChunk.doc_category.in_(known_categories))
+            .filter(~DocumentChunk.source_file.startswith(UPLOAD_PREFIX))
             .distinct()
             .all()
         )
     }
     orphans = db_paths - disk_paths
     if orphans:
-        db.query(DocumentChunk).filter(
+        from app.rag.purge import purge_chunks
+        purge_chunks(db, [row[0] for row in db.query(DocumentChunk.id).filter(
             DocumentChunk.source_file.in_(orphans),
             DocumentChunk.doc_category.in_(known_categories),
-        ).delete(synchronize_session=False)
-        db.commit()
+        )])
         summary["orphans_removed"] = len(orphans)
 
     return summary

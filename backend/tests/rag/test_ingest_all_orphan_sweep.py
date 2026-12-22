@@ -34,9 +34,11 @@ def db_session():
 
     import app.models  # noqa: F401 — register models so metadata is complete
     from app.core.database import Base
+    from app.models.change_request_context import ChangeRequestContext
 
     engine = create_engine("sqlite://")
-    Base.metadata.create_all(engine, tables=[DocumentChunk.__table__])
+    # The sweep deletes through purge_chunks, which also rewrites context snapshots.
+    Base.metadata.create_all(engine, tables=[DocumentChunk.__table__, ChangeRequestContext.__table__])
     session = sessionmaker(bind=engine, expire_on_commit=False)()
     try:
         yield session
@@ -113,7 +115,7 @@ def test_legacy_folder_alias_is_scanned(db_session, tmp_path, monkeypatch, caplo
     # Keep the test off the embedding backend; this is about which folders the
     # scan reaches, not about vectors.
     monkeypatch.setattr(ingestion, "embed_texts",
-                        lambda texts: [[0.0] * 8 for _ in texts])
+                        lambda texts: [[0.0] * 768 for _ in texts])
     db_session.add(_chunk(source_file=f"{legacy}/old.md"))
     db_session.commit()
 
@@ -128,3 +130,29 @@ def test_legacy_folder_alias_is_scanned(db_session, tmp_path, monkeypatch, caplo
     assert not summary.get("orphans_removed")
     assert any("superseded folder name" in r.message for r in caplog.records), (
         "the operator was never told to rename the directory")
+
+
+def test_sweep_spares_uploads_but_removes_real_orphans(db_session, tmp_path, monkeypatch):
+    """An API upload has no file on disk by design; a deleted KB file does.
+
+    Uploads used to be stored under their bare filename in a KB category, so the
+    next sweep of that category's folder took them for deleted files and dropped
+    them. They now live under ``uploads/<category>/`` and the sweep skips them,
+    while still removing a row whose file really did disappear.
+    """
+    from app.core.config import settings
+    from app.rag import ingestion, purge
+
+    folder, category = next(iter(FOLDER_TO_CATEGORY.items()))
+    (tmp_path / folder).mkdir()
+    monkeypatch.setattr(settings, "knowledge_base_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(purge, "_invalidate_bm25", lambda: None)
+    upload = ingestion.upload_source_file(category, "guide.pdf")
+    db_session.add(_chunk(source_file=upload, doc_category=category))
+    db_session.add(_chunk(source_file=f"{folder}/removed.md", doc_category=category))
+    db_session.commit()
+
+    summary = ingestion.ingest_all(db_session, force=False)
+
+    assert [r.source_file for r in db_session.query(DocumentChunk)] == [upload]
+    assert summary.get("orphans_removed") == 1

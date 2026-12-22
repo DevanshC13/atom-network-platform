@@ -13,9 +13,10 @@ from sqlalchemy import select, func, distinct
 
 from app.core.deps import DbDep, AdminUser
 from app.core.domain.registry import prompt_block
-from app.models.document_chunk import DocumentChunk, DocCategory
+from app.models.document_chunk import CODE_SOURCE_CATEGORIES, DocumentChunk, DocCategory
 from app.models.base import generate_uuid
-from app.rag.ingestion import get_ingestion_status, BATCH_SIZE
+from app.rag.ingestion import get_ingestion_status, upload_source_file, BATCH_SIZE
+from app.rag.purge import purge_chunks
 from app.rag.chunking import chunk_file, SUPPORTED_EXTENSIONS
 from app.rag.retrieval import retrieve
 from app.rag.embeddings import embed_texts
@@ -200,22 +201,25 @@ async def upload_document(
 
     logger.info("Document chunked: file=%s chunks=%d", filename, len(structured))
 
-    db.query(DocumentChunk).filter(
-        DocumentChunk.source_file == filename,
-        DocumentChunk.doc_category != DocCategory.JAVA_SOURCE,
-    ).delete(synchronize_session=False)
-    db.flush()
+    # Embed before touching the stored version, so a failed embed leaves it in place.
+    embeddings = []
+    for batch_start in range(0, len(structured), BATCH_SIZE):
+        embeddings += embed_texts([row["content"] for row in structured[batch_start: batch_start + BATCH_SIZE]])
+
+    source_file = upload_source_file(category, filename)
+    purge_chunks(db, [row[0] for row in db.query(DocumentChunk.id).filter(
+        DocumentChunk.source_file == source_file,
+        DocumentChunk.doc_category == category,
+    )])
 
     uploaded_at = datetime.now(timezone.utc).isoformat()
     total_stored = 0
     for batch_start in range(0, len(structured), BATCH_SIZE):
         batch = structured[batch_start: batch_start + BATCH_SIZE]
-        embeddings = embed_texts([row["content"] for row in batch])
-
-        for idx, (row, embedding) in enumerate(zip(batch, embeddings)):
+        for idx, (row, embedding) in enumerate(zip(batch, embeddings[batch_start: batch_start + BATCH_SIZE])):
             db.add(DocumentChunk(
                 id=generate_uuid(),
-                source_file=filename,
+                source_file=source_file,
                 doc_category=category,
                 content=row["content"],
                 embedding=embedding,
@@ -235,36 +239,29 @@ async def upload_document(
     db.commit()
     logger.info("Document stored: file=%s category=%s chunks=%d", filename, category, total_stored)
 
-    return {"file_name": filename, "category": category, "chunks_created": total_stored}
+    return {"file_name": filename, "source_file": source_file, "category": category, "chunks_created": total_stored}
 
 
 @router.delete("/file/{file_name:path}")
 def delete_file_chunks(file_name: str, db: DbDep, _: AdminUser):
-    """Delete all chunks for a specific file."""
-    chunks = (
-        db.query(DocumentChunk)
-        .filter(DocumentChunk.source_file == file_name)
-        .filter(DocumentChunk.doc_category != DocCategory.JAVA_SOURCE)
-        .all()
-    )
-    if not chunks:
+    """Delete all chunks for a specific knowledge file (code chunks are managed by code indexing)."""
+    ids = [row[0] for row in db.query(DocumentChunk.id)
+           .filter(DocumentChunk.source_file == file_name)
+           .filter(DocumentChunk.doc_category.notin_(CODE_SOURCE_CATEGORIES))]
+    if not ids:
         raise HTTPException(status_code=404, detail="File not found in knowledge base")
 
-    count = len(chunks)
-    for c in chunks:
-        db.delete(c)
-    db.commit()
+    count = purge_chunks(db, ids)
     logger.info("File deleted: file=%s chunks=%d", file_name, count)
     return {"deleted": True, "file_name": file_name, "chunks_deleted": count}
 
 
 @router.delete("/chunks")
 def clear_chunks(db: DbDep, _: AdminUser):
-    """Delete all product knowledge chunks (not java_source)."""
-    count = db.query(DocumentChunk).filter(DocumentChunk.doc_category != DocCategory.JAVA_SOURCE).count()
-    db.query(DocumentChunk).filter(DocumentChunk.doc_category != DocCategory.JAVA_SOURCE).delete()
-    db.commit()
-    return {"deleted_chunks": count}
+    """Delete all product knowledge chunks (code chunks are managed by code indexing)."""
+    ids = [row[0] for row in db.query(DocumentChunk.id)
+           .filter(DocumentChunk.doc_category.notin_(CODE_SOURCE_CATEGORIES))]
+    return {"deleted_chunks": purge_chunks(db, ids)}
 
 
 @router.post("/search")
