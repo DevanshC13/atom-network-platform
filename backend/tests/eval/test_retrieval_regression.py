@@ -125,3 +125,33 @@ def test_retrieval_no_regression_vs_baseline():
         + "\n  ".join(regressions)
         + f"\n(threshold: {THRESHOLD:+.4f} per-metric; override via EVAL_REGRESSION_THRESHOLD)"
     )
+
+
+@pytest.mark.eval
+def test_scoped_conversations_never_leak_and_do_not_regress():
+    """Seeds its own two-partner conversation (conversation_fixture.json), so unlike
+    the test above it needs no shipped corpus: only a migrated DB and the embedder.
+
+    A leak fails regardless of baseline: one partner's conversation in another's
+    results is a disclosure, not a quality dip."""
+    baseline = json.loads(BASELINE_PATH.read_text()).get("scoped")
+    if not baseline:
+        pytest.skip("No scoped baseline in baseline.json yet.")
+
+    from app.rag import embeddings as _emb
+    before = _emb.embed_failure_stats()["zero_vector_total"]
+    try:
+        report = runner.run_scoped()
+    except Exception as e:
+        pytest.skip(f"Eval infra unavailable (DB/Ollama?): {e}")
+    if report["infra_errors"] or _emb.embed_failure_stats()["zero_vector_total"] - before:
+        pytest.skip("Retrieval or embedding unavailable for some cases; metrics are meaningless.")
+
+    leaked = [c["id"] for c in report["per_case"] if c.get("leaked")]
+    assert not leaked, f"out-of-scope conversation returned for cases {leaked}"
+    regressions = [
+        f"{m}: baseline={baseline['metrics'][m]:.4f} current={report['metrics'][m]:.4f}"
+        for m in METRICS_TO_GATE
+        if report["metrics"][m] - baseline["metrics"].get(m, 0.0) < -THRESHOLD
+    ]
+    assert not regressions, "Scoped retrieval regressed:\n  " + "\n  ".join(regressions)

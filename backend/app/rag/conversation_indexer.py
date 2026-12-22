@@ -115,6 +115,9 @@ def index_messages(db: Session, message_ids: list[str]) -> int:
             continue
         indexed += 1
     db.commit()
+    if indexed:
+        from app.rag.purge import _invalidate_bm25
+        _invalidate_bm25()   # the in-memory BM25 index only sees new chunks after a generation bump
     return indexed
 
 

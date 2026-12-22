@@ -53,13 +53,15 @@ def db(monkeypatch):
     from app.rag import embeddings, purge
 
     monkeypatch.setattr(embeddings, "embed_texts", lambda texts: [VEC for _ in texts])
-    monkeypatch.setattr(purge, "_invalidate_bm25", lambda: None)
+    bumps = []
+    monkeypatch.setattr(purge, "_invalidate_bm25", lambda: bumps.append(1))
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[t.__table__ for t in (
         ChangeRequest, PartnerAgent, NegotiationThread, NegotiationMessage,
         KnowledgeDocument, DocumentChunk, ChangeRequestContext)])
     s = sessionmaker(bind=engine, expire_on_commit=False)()
     _seed(s)
+    s.info["bm25_bumps"] = bumps
     yield s
     s.close()
 
@@ -73,6 +75,7 @@ def test_only_sent_free_text_is_indexed_once(db):
 
     assert reindex_missing(db) == 3
     assert _indexed(db) == ["a1", "q1", "q2"], "drafts and structured events stay out"
+    assert db.info["bm25_bumps"], "new chunks must reach the in-memory BM25 index"
     assert reindex_missing(db) == 0
 
 

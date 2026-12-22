@@ -116,12 +116,18 @@ def _first_match_rank(retrieved: list[dict], spec: dict) -> int | None:
 # ── Case scoring ─────────────────────────────────────────────────────────────
 
 def score_case(case: dict, retrieved: list[dict]) -> dict:
-    """Per-case metrics given a retrieved top-k list."""
+    """Per-case metrics given a retrieved top-k list.
+
+    `forbidden` specs are results that must never appear (another partner's
+    conversation, an unsent draft); any match marks the case `leaked`. A case
+    with no `expected` is negative-only and stays out of the recall averages.
+    """
     expected = case["expected"]
+    leaked = any(_first_match_rank(retrieved, spec) for spec in case.get("forbidden", []))
     if not expected:
         return {"id": case["id"], "recall_at_5": 0.0, "recall_at_10": 0.0,
                 "reciprocal_rank": 0.0, "covered": False,
-                "match_ranks": []}
+                "match_ranks": [], "leaked": leaked, "negative_only": True}
 
     ranks: list[int | None] = [_first_match_rank(retrieved, spec) for spec in expected]
 
@@ -140,18 +146,23 @@ def score_case(case: dict, retrieved: list[dict]) -> dict:
         "reciprocal_rank": reciprocal,
         "covered": any(r is not None and r <= 10 for r in ranks),
         "match_ranks": ranks,
+        "leaked": leaked,
     }
 
 
 # ── Dataset-level aggregate ──────────────────────────────────────────────────
 
 def aggregate(case_results: list[dict]) -> dict:
+    leaks = sum(1 for r in case_results if r.get("leaked"))
+    total = len(case_results)
+    case_results = [r for r in case_results if not r.get("negative_only")]
     n = len(case_results)
     if n == 0:
-        return {"cases": 0, "recall_at_5": 0.0, "recall_at_10": 0.0,
-                "mrr": 0.0, "citation_coverage": 0.0}
+        return {"cases": total, "recall_at_5": 0.0, "recall_at_10": 0.0,
+                "mrr": 0.0, "citation_coverage": 0.0, "scope_leaks": leaks}
     return {
-        "cases": n,
+        "cases": total,
+        "scope_leaks": leaks,
         "recall_at_5":       round(sum(r["recall_at_5"] for r in case_results) / n, 4),
         "recall_at_10":      round(sum(r["recall_at_10"] for r in case_results) / n, 4),
         "mrr":               round(sum(r["reciprocal_rank"] for r in case_results) / n, 4),
@@ -161,14 +172,15 @@ def aggregate(case_results: list[dict]) -> dict:
 
 # ── Live retrieval (imported lazily; requires DB + Ollama) ───────────────────
 
-def _run_retrieve(query: str, top_k: int):
+def _run_retrieve(query: str, top_k: int, scope: dict | None = None):
     """Call hybrid_retrieve with a fresh DB session. Raises on infra failure."""
     from app.core.database import SessionLocal  # lazy import
     from app.rag.retrieval import retrieve
+    from app.rag.scope import RetrievalScope
 
     db = SessionLocal()
     try:
-        return retrieve(query, db, top_k=top_k)
+        return retrieve(query, db, top_k=top_k, scope=RetrievalScope(**scope) if scope else None)
     finally:
         db.close()
 
@@ -183,7 +195,7 @@ def run(gold_path: Path = GOLD_PATH, top_k: int = 10, write_baseline: bool = Tru
     infra_errors: list[dict] = []
     for case in cases:
         try:
-            retrieved = _run_retrieve(case["query"], top_k=top_k)
+            retrieved = _run_retrieve(case["query"], top_k=top_k, scope=case.get("scope"))
         except Exception as e:
             logger.error("Retrieval failed for case %s: %s", case["id"], e)
             infra_errors.append({"id": case["id"], "error": str(e)})
@@ -217,6 +229,7 @@ def run(gold_path: Path = GOLD_PATH, top_k: int = 10, write_baseline: bool = Tru
         f"recall@10={agg['recall_at_10']} "
         f"mrr={agg['mrr']} "
         f"citation_coverage={agg['citation_coverage']} "
+        f"scope_leaks={agg['scope_leaks']} "
         f"(cases={agg['cases']}, infra_errors={len(infra_errors)})"
     )
 
@@ -228,9 +241,86 @@ def run(gold_path: Path = GOLD_PATH, top_k: int = 10, write_baseline: bool = Tru
     return report
 
 
+# ── Scoped conversation eval (self-seeded) ───────────────────────────────────
+
+SCOPE_GOLD_PATH = HERE / "retrieval_scope_gold.jsonl"
+FIXTURE_PATH = HERE / "conversation_fixture.json"
+
+
+def _remove_fixture(db, fx: dict) -> None:
+    from sqlalchemy import delete, select
+    from app.models.change_request import ChangeRequest
+    from app.models.knowledge_document import KnowledgeDocument
+    from app.models.phase_c import NegotiationMessage, NegotiationThread, PartnerAgent
+    from app.models.user import User
+    from app.rag.purge import _invalidate_bm25
+
+    change_id = fx["change"]["id"]
+    threads = select(NegotiationThread.id).where(NegotiationThread.change_request_id == change_id)
+    db.execute(delete(KnowledgeDocument).where(KnowledgeDocument.change_request_id == change_id))
+    db.execute(delete(NegotiationMessage).where(NegotiationMessage.thread_id.in_(threads)))
+    db.execute(delete(NegotiationThread).where(NegotiationThread.change_request_id == change_id))
+    db.execute(delete(PartnerAgent).where(PartnerAgent.id.in_([p["id"] for p in fx["partners"]])))
+    db.execute(delete(ChangeRequest).where(ChangeRequest.id == change_id))
+    db.execute(delete(User).where(User.id == fx["user_id"]))
+    db.commit()
+    _invalidate_bm25()
+
+
+def _seed_fixture(db, fx: dict) -> list[str]:
+    from app.models.change_request import ChangeRequest
+    from app.models.phase_c import NegotiationMessage, NegotiationRole, NegotiationThread, PartnerAgent
+    from app.models.user import User, UserRole
+
+    uid = fx["user_id"]
+    db.add(User(id=uid, username=uid, email=f"{uid}@eval.invalid", password_hash="!",
+                role=UserRole.PRODUCT_OWNER, is_active=False))
+    db.add(ChangeRequest(id=fx["change"]["id"], initial_prompt="retrieval eval fixture",
+                         created_by=uid, title=fx["change"]["title"]))
+    db.flush()
+    ids = []
+    for p in fx["partners"]:
+        db.add(PartnerAgent(id=p["id"], name=p["name"], partner_type=["participant"]))
+        db.flush()
+        thread_id = f"{p['id']}-general"
+        db.add(NegotiationThread(id=thread_id, change_request_id=fx["change"]["id"],
+                                 partner_id=p["id"], kind="general"))
+        db.flush()
+        for i, m in enumerate(p["messages"]):
+            mid = f"{p['id']}-{i}"
+            db.add(NegotiationMessage(id=mid, thread_id=thread_id,
+                                      role=NegotiationRole(m["role"]), content=m["content"]))
+            db.flush()
+            ids.append(mid)
+    db.commit()
+    return ids
+
+
+def run_scoped(top_k: int = 10) -> dict:
+    """Seed two partners' conversations, index them for real, score the scoped cases, remove them.
+
+    Uses the live database and embedder like `run()`; everything it writes
+    sits under the fixture's `eval-` ids and is deleted again, also on failure.
+    """
+    from app.core.database import SessionLocal
+    from app.rag.conversation_indexer import index_messages
+
+    fx = json.loads(FIXTURE_PATH.read_text())
+    db = SessionLocal()
+    try:
+        _remove_fixture(db, fx)   # a previous run that died mid-way
+        indexed = index_messages(db, _seed_fixture(db, fx))
+        logger.info("Seeded and indexed %d fixture messages", indexed)
+        return run(SCOPE_GOLD_PATH, top_k=top_k, write_baseline=False)
+    finally:
+        db.rollback()
+        _remove_fixture(db, fx)
+        db.close()
+
+
 if __name__ == "__main__":
     try:
-        report = run()
+        report = run_scoped() if "--scoped" in sys.argv else run()
     except Exception as e:
         logger.error("Eval run failed: %s", e)
         sys.exit(1)

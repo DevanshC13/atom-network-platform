@@ -81,6 +81,20 @@ Cases should span the taxonomy buckets your domain pack declares
 (`feature_taxonomy`), so a gap in one bucket shows up as a gap rather than as a
 slightly lower average.
 
+## Scoped conversation retrieval
+
+`python -m tests.eval.run_retrieval_eval --scoped` checks that a negotiation
+message is found only inside its own change and partner scope. It needs no
+shipped corpus: it seeds `conversation_fixture.json` (two partners on one change,
+under `eval-` ids), indexes it with the real indexer and embedder, scores
+`retrieval_scope_gold.jsonl`, and deletes everything again, also on failure.
+
+A case may carry `scope` (`change_request_id`, `partner_id`, or `null` for an
+unscoped search) and `forbidden` specs: results that must never appear. Any
+forbidden hit counts toward `scope_leaks`, which the regression test fails on
+regardless of baseline. Cases with an empty `expected` are negative-only and stay
+out of the recall averages. The baseline is `baseline.json` → `scoped`.
+
 ## Gold sets are per-domain
 
 A gold set is domain data. Every query in it, and every keyword it is scored on,
