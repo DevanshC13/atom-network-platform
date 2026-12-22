@@ -37,24 +37,30 @@ async function changeFacts(change) {
   const shipped = live.some(p => p.status !== 'assigned')
   const stage = st.frozen || st.is_finalized ? 'frozen' : st.open_rounds > 0 ? 'round_open' : shipped ? 'round_closed' : 'not_shipped'
   const blocked = pre.filter(p => p.blocked).length
-  // Clusters group counter-proposals; when nothing is clustered yet, count the open proposals.
+  // An estimate: clusters group counter-proposals, but a partner's chat question gets a cluster
+  // too, so this can over-count. getRollout replaces it with the exact counts.
   const requests = st.pending_clusters || st.open_counter_proposals || 0
-  const need = blocked ? { kind: 'blocked', text: `${blocked} blocked` }
-    : stage === 'round_closed' ? { kind: 'ship', text: 'Send next version or continue' }
-    : requests && stage !== 'frozen' ? { kind: 'decide', text: `Decide ${requests} request${requests === 1 ? '' : 's'}` }
-    : stage === 'not_shipped' && live.length ? { kind: 'send', text: 'Send the kit' }
-    : null
   return {
-    summary: {
+    summary: withCounts({
       crId: id, title: change.title || 'Untitled change', releasedAt: change.updated_at || change.created_at,
       version: st.negotiation_version || 1, stage, stageLabel: STAGE[stage].label,
       hoursLeft: null, evalPassed: null,
       partners: live.length, inRollout: pre.length, inCertification: live.length - pre.length,
-      blocked, requests, questions: 0, round: null, maxRounds: null,
-      behind: 0, pending: 0, need, needsYou: !!need, lastShipAt: null,
-    },
+      blocked, round: null, maxRounds: null, behind: 0, pending: 0, lastShipAt: null,
+    }, requests, 0),
     assigned: live,
   }
+}
+
+function withCounts(s, requests, questions) {
+  const live = s.stage !== 'frozen'
+  const need = s.blocked ? { kind: 'blocked', text: `${s.blocked} blocked` }
+    : s.stage === 'round_closed' ? { kind: 'ship', text: 'Send next version or continue' }
+    : requests && live ? { kind: 'decide', text: `Decide ${requests} request${requests === 1 ? '' : 's'}` }
+    : questions && live ? { kind: 'questions', text: `Answer ${questions} partner message${questions === 1 ? '' : 's'}` }
+    : s.stage === 'not_shipped' && s.partners ? { kind: 'send', text: 'Send the kit' }
+    : null
+  return { ...s, requests, questions, need, needsYou: !!need }
 }
 
 const getChange = (crId) => get(`/changes/${enc(crId)}`)
@@ -74,7 +80,9 @@ export async function listRollouts({ q = '', stage = '', needs = '', page, pageS
 }
 
 export async function getRollout(crId) {
-  return (await changeFacts(await getChange(crId))).summary
+  const [{ summary }, reqs] = await Promise.all([changeFacts(await getChange(crId)), listRequests(crId)])
+  const count = (...kinds) => reqs.open.filter(x => kinds.includes(x.kind)).length
+  return withCounts(summary, count('shared', 'single'), count('question'))
 }
 
 export async function listRolloutPartners(crId, { q = '', status = '', page, pageSize = 20 } = {}) {
@@ -101,6 +109,25 @@ export async function continueRound(crId) {
   await post(`/changes/${enc(crId)}/negotiate/advance-round`)
   return getRollout(crId)
 }
+
+// ── Negotiation and Kit tabs (/api/cert-console, backend/app/api/cert_console.py) ──
+const ro = (crId, path) => `/cert-console/rollouts/${enc(crId)}${path}`
+
+export const listRequests = (crId) => get(ro(crId, '/requests'))
+export const getKitOverview = (crId) => get(ro(crId, '/kit'))
+
+export async function closeRound(crId) {
+  await post(ro(crId, '/close'))
+  return getRollout(crId)
+}
+export const removePartner = (crId, bankId) => post(ro(crId, `/partners/${enc(bankId)}/remove`))
+
+/** verdict: accept | modify | reject | answer | resolve — the key says which endpoint (see cert_console.py). */
+export async function decideRequest(crId, key, verdict, note) {
+  await post(ro(crId, '/decide'), { key, verdict, note: note ?? null })
+  return { ok: true }
+}
+export const answerQuestion = (crId, key, text) => decideRequest(crId, key, 'answer', text)
 
 // ── Negotiation › Rules (brd_requirements) ──────────────────────────────────
 // tolerance_config holds one of these keys; the UI edits a single number.
