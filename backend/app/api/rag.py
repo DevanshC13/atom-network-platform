@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: MIT
 
 """RAG management API — admin-only endpoints for the knowledge base pipeline."""
+import hashlib
 import logging
 import tempfile
 from datetime import datetime, timezone
@@ -15,8 +16,11 @@ from app.core.deps import DbDep, AdminUser
 from app.core.domain.registry import prompt_block
 from app.models.document_chunk import CODE_SOURCE_CATEGORIES, DocumentChunk, DocCategory
 from app.models.base import generate_uuid
+from app.models.knowledge_document import SourceType
+from app.rag.documents import active_document, mark_deleted, open_version
 from app.rag.ingestion import get_ingestion_status, upload_source_file, BATCH_SIZE
 from app.rag.purge import purge_chunks
+from app.services import blob_store
 from app.rag.chunking import chunk_file, SUPPORTED_EXTENSIONS
 from app.rag.retrieval import retrieve
 from app.rag.embeddings import embed_texts
@@ -187,6 +191,14 @@ async def upload_document(
     if len(content) > MAX_RAG_UPLOAD_BYTES:
         raise HTTPException(status_code=413, detail=f"File too large (max {MAX_RAG_UPLOAD_BYTES // (1024 * 1024)} MB).")
 
+    source_file = upload_source_file(category, filename)
+    content_sha256 = hashlib.sha256(content).hexdigest()
+    current = active_document(db, SourceType.KB_UPLOAD, source_file, category)
+    if (current is not None and current.content_sha256 == content_sha256
+            and db.query(DocumentChunk.id).filter(DocumentChunk.document_id == current.id).first()):
+        return {"file_name": filename, "source_file": source_file, "category": category,
+                "chunks_created": 0, "unchanged": True}
+
     with tempfile.NamedTemporaryFile(suffix=suffix, delete=False) as tmp:
         tmp.write(content)
         tmp_path = Path(tmp.name)
@@ -206,11 +218,13 @@ async def upload_document(
     for batch_start in range(0, len(structured), BATCH_SIZE):
         embeddings += embed_texts([row["content"] for row in structured[batch_start: batch_start + BATCH_SIZE]])
 
-    source_file = upload_source_file(category, filename)
-    purge_chunks(db, [row[0] for row in db.query(DocumentChunk.id).filter(
+    old_ids = [row[0] for row in db.query(DocumentChunk.id).filter(
         DocumentChunk.source_file == source_file,
         DocumentChunk.doc_category == category,
-    )])
+    )]
+    blob_sha256 = blob_store.put(db, content, file.content_type)
+    doc = open_version(db, source_type=SourceType.KB_UPLOAD, source_ref=source_file, doc_category=category,
+                       title=filename, content_sha256=content_sha256, blob_sha256=blob_sha256)
 
     uploaded_at = datetime.now(timezone.utc).isoformat()
     total_stored = 0
@@ -221,6 +235,7 @@ async def upload_document(
                 id=generate_uuid(),
                 source_file=source_file,
                 doc_category=category,
+                document_id=doc.id,
                 content=row["content"],
                 embedding=embedding,
                 chunk_index=batch_start + idx,
@@ -236,7 +251,11 @@ async def upload_document(
             total_stored += 1
         db.flush()
 
-    db.commit()
+    # One transaction: the new version, its chunks, and removal of the old chunks.
+    if old_ids:
+        purge_chunks(db, old_ids)
+    else:
+        db.commit()
     logger.info("Document stored: file=%s category=%s chunks=%d", filename, category, total_stored)
 
     return {"file_name": filename, "source_file": source_file, "category": category, "chunks_created": total_stored}
@@ -251,6 +270,7 @@ def delete_file_chunks(file_name: str, db: DbDep, _: AdminUser):
     if not ids:
         raise HTTPException(status_code=404, detail="File not found in knowledge base")
 
+    mark_deleted(db, ids)
     count = purge_chunks(db, ids)
     logger.info("File deleted: file=%s chunks=%d", file_name, count)
     return {"deleted": True, "file_name": file_name, "chunks_deleted": count}
@@ -261,6 +281,7 @@ def clear_chunks(db: DbDep, _: AdminUser):
     """Delete all product knowledge chunks (code chunks are managed by code indexing)."""
     ids = [row[0] for row in db.query(DocumentChunk.id)
            .filter(DocumentChunk.doc_category.notin_(CODE_SOURCE_CATEGORIES))]
+    mark_deleted(db, ids)
     return {"deleted_chunks": purge_chunks(db, ids)}
 
 

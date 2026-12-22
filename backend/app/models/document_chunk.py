@@ -3,7 +3,7 @@
 
 from datetime import datetime
 
-from sqlalchemy import String, Text, JSON, Integer, DateTime, Float, Boolean
+from sqlalchemy import String, Text, JSON, Integer, DateTime, Float, Boolean, ForeignKey, Index
 from sqlalchemy.orm import mapped_column, Mapped
 from pgvector.sqlalchemy import Vector
 from app.core.database import Base
@@ -127,3 +127,13 @@ class DocumentChunk(Base, TimestampMixin):
     # and the LSP successfully resolved the call. Cross-file inheritance
     # (and TS via its own LSP resolver) reuse this same column.
     cross_file_calls: Mapped[list | None] = mapped_column(JSON,    nullable=True)
+
+    # The source document this chunk belongs to (alembic 0002). Deleting the
+    # document deletes its chunks. The scope is copied from the document so
+    # scoped retrieval can filter without a join.
+    document_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("knowledge_documents.id", ondelete="CASCADE"), nullable=True, index=True)
+    change_request_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    partner_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+
+    __table_args__ = (Index("ix_document_chunks_scope", "change_request_id", "partner_id"),)

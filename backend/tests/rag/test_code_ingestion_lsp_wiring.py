@@ -86,6 +86,7 @@ def mock_ingest_deps(monkeypatch):
             class _Q:
                 def filter(self, *a, **kw): return self
                 def all(self): return []
+                def __iter__(self): return iter([])
             return _Q()
         def flush(self): pass
         def commit(self): pass

@@ -680,6 +680,10 @@ class NegotiationThread(Base):
 
     messages: Mapped[list["NegotiationMessage"]] = relationship(back_populates="thread", cascade="all, delete-orphan")
 
+    __table_args__ = (
+        UniqueConstraint("change_request_id", "partner_id", "kind", name="uq_negotiation_threads_change_partner_kind"),
+    )
+
 
 class NegotiationMessage(Base):
     __tablename__ = "negotiation_messages"
@@ -712,8 +716,22 @@ class NegotiationMessage(Base):
     # raised StringDataRightTruncation on insert. Leaves room for future event kinds.
     event_kind: Mapped[str | None] = mapped_column(String(40), nullable=True)
     created_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), default=utcnow, nullable=False)
+    # Conversation-log columns (alembic 0002). `seq` orders a thread; `direction`
+    # is inbound | outbound | internal. `reply_to_id` points an answer or draft at
+    # the message it answers; `draft_of_id` points a sent reply at its AI draft.
+    direction: Mapped[str | None] = mapped_column(String(10), nullable=True)
+    author_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    a2a_message_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("a2a_messages.id", ondelete="SET NULL"), nullable=True)
+    reply_to_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("negotiation_messages.id", ondelete="SET NULL"), nullable=True)
+    draft_of_id: Mapped[str | None] = mapped_column(
+        String(36), ForeignKey("negotiation_messages.id", ondelete="SET NULL"), nullable=True)
+    seq: Mapped[int | None] = mapped_column(Integer, nullable=True)
 
     thread: Mapped["NegotiationThread"] = relationship(back_populates="messages")
+
+    __table_args__ = (UniqueConstraint("thread_id", "seq", name="uq_negotiation_messages_thread_seq"),)
 
 
 class CounterProposal(Base):

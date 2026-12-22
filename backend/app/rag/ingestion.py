@@ -16,6 +16,7 @@ and use the docgen branch's structured chunker for the broader document set.
 That restores the missing the Authority/KB ingestion behavior without regressing the
 post-merge retrieval enhancements that depend on markdown breadcrumbs.
 """
+import hashlib
 import logging
 from concurrent.futures import ThreadPoolExecutor, as_completed
 from datetime import datetime, timezone
@@ -24,7 +25,8 @@ from pathlib import Path
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
-from app.models.document_chunk import DocCategory, DocumentChunk
+from app.models.document_chunk import CODE_SOURCE_CATEGORIES, DocCategory, DocumentChunk
+from app.models.knowledge_document import SourceType
 from app.models.base import generate_uuid
 from app.rag.chunking import chunk_file, SUPPORTED_EXTENSIONS
 from app.rag.embeddings import embed_texts
@@ -267,11 +269,9 @@ def ingest_all(db: Session, force: bool = False) -> dict:
             summary["errors"] += 1
             continue
 
-        db.query(DocumentChunk).filter(
-            DocumentChunk.source_file == rel_path
-        ).delete(synchronize_session=False)
-        db.flush()
-
+        # Embed before touching the stored version: an embed failure used to
+        # `continue` with the old chunks' delete still pending, and the next
+        # file's commit committed it, losing this file from retrieval.
         chunk_objects = []
         ingested_at = datetime.now(timezone.utc).isoformat()
         for batch_start in range(0, len(chunk_rows), BATCH_SIZE):
@@ -312,8 +312,23 @@ def ingest_all(db: Session, force: bool = False) -> dict:
         if not chunk_objects:
             continue
 
+        from app.rag.documents import open_version
+        from app.rag.purge import purge_chunks
+        old_ids = [row[0] for row in db.query(DocumentChunk.id).filter(
+            DocumentChunk.source_file == rel_path,
+            DocumentChunk.doc_category.notin_(CODE_SOURCE_CATEGORIES),
+        )]
+        doc = open_version(db, source_type=SourceType.KB_FILE, source_ref=rel_path, doc_category=category,
+                           title=file_path.name, content_sha256=hashlib.sha256(file_path.read_bytes()).hexdigest())
+        for chunk in chunk_objects:
+            chunk.document_id = doc.id
         db.add_all(chunk_objects)
-        db.commit()
+        db.flush()
+        # One transaction: the new version, its chunks, and removal of the old chunks.
+        if old_ids:
+            purge_chunks(db, old_ids)
+        else:
+            db.commit()
 
         if is_update:
             summary["updated"] += 1
@@ -360,11 +375,14 @@ def ingest_all(db: Session, force: bool = False) -> dict:
     }
     orphans = db_paths - disk_paths
     if orphans:
+        from app.rag.documents import mark_deleted
         from app.rag.purge import purge_chunks
-        purge_chunks(db, [row[0] for row in db.query(DocumentChunk.id).filter(
+        orphan_ids = [row[0] for row in db.query(DocumentChunk.id).filter(
             DocumentChunk.source_file.in_(orphans),
             DocumentChunk.doc_category.in_(known_categories),
-        )])
+        )]
+        mark_deleted(db, orphan_ids)
+        purge_chunks(db, orphan_ids)
         summary["orphans_removed"] = len(orphans)
 
     return summary

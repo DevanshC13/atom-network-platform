@@ -33,12 +33,15 @@ def db_session():
     from sqlalchemy.orm import sessionmaker
 
     import app.models  # noqa: F401 — register models so metadata is complete
+    import app.models.phase_c  # noqa: F401 — tables the document foreign keys name
     from app.core.database import Base
     from app.models.change_request_context import ChangeRequestContext
+    from app.models.knowledge_document import KnowledgeDocument
 
     engine = create_engine("sqlite://")
     # The sweep deletes through purge_chunks, which also rewrites context snapshots.
-    Base.metadata.create_all(engine, tables=[DocumentChunk.__table__, ChangeRequestContext.__table__])
+    Base.metadata.create_all(engine, tables=[
+        KnowledgeDocument.__table__, DocumentChunk.__table__, ChangeRequestContext.__table__])
     session = sessionmaker(bind=engine, expire_on_commit=False)()
     try:
         yield session
@@ -156,3 +159,57 @@ def test_sweep_spares_uploads_but_removes_real_orphans(db_session, tmp_path, mon
 
     assert [r.source_file for r in db_session.query(DocumentChunk)] == [upload]
     assert summary.get("orphans_removed") == 1
+
+
+BODY = "This section explains how the feature behaves for partners, with enough text to chunk. "
+
+
+def _kb_file(tmp_path, monkeypatch, name, text):
+    from app.core.config import settings
+    from app.rag import purge
+
+    folder = next(iter(FOLDER_TO_CATEGORY))
+    (tmp_path / folder).mkdir(exist_ok=True)
+    (tmp_path / folder / name).write_text(f"# {name}\n\n{text}\n")
+    monkeypatch.setattr(settings, "knowledge_base_dir", str(tmp_path), raising=False)
+    monkeypatch.setattr(purge, "_invalidate_bm25", lambda: None)
+    return f"{folder}/{name}"
+
+
+def test_reingesting_a_changed_file_versions_its_document(db_session, tmp_path, monkeypatch):
+    from app.models.knowledge_document import KnowledgeDocument
+    from app.rag import ingestion
+
+    monkeypatch.setattr(ingestion, "embed_texts", lambda texts: [[0.0] * 768 for _ in texts])
+    path = _kb_file(tmp_path, monkeypatch, "a.md", BODY * 2)
+    ingestion.ingest_all(db_session, force=True)
+    _kb_file(tmp_path, monkeypatch, "a.md", BODY * 3)
+    ingestion.ingest_all(db_session, force=True)
+
+    docs = db_session.query(KnowledgeDocument).order_by(KnowledgeDocument.created_at).all()
+    assert [(d.source_ref, d.status) for d in docs] == [(path, "superseded"), (path, "active")]
+    assert docs[0].content_sha256 != docs[1].content_sha256
+    assert {c.document_id for c in db_session.query(DocumentChunk)} == {docs[1].id}
+
+
+def test_a_failed_embed_on_reingest_keeps_the_previous_chunks(db_session, tmp_path, monkeypatch):
+    """The old chunks' delete used to be flushed before embedding; when the embed
+    failed, the next file's commit committed it and the file left retrieval."""
+    from app.rag import ingestion
+
+    monkeypatch.setattr(ingestion, "embed_texts", lambda texts: [[0.0] * 768 for _ in texts])
+    a = _kb_file(tmp_path, monkeypatch, "a.md", "ALPHA " + BODY * 2)
+    _kb_file(tmp_path, monkeypatch, "b.md", BODY * 2)
+    ingestion.ingest_all(db_session, force=True)
+    before = {c.id for c in db_session.query(DocumentChunk).filter(DocumentChunk.source_file == a)}
+
+    def embed(texts):
+        if any("ALPHA" in t for t in texts):
+            raise RuntimeError("embedding backend down")
+        return [[0.0] * 768 for _ in texts]
+    monkeypatch.setattr(ingestion, "embed_texts", embed)
+    summary = ingestion.ingest_all(db_session, force=True)
+
+    db_session.expire_all()
+    assert summary["errors"] == 1
+    assert {c.id for c in db_session.query(DocumentChunk).filter(DocumentChunk.source_file == a)} == before

@@ -16,6 +16,7 @@ from app.models.product_kit import ProductKitDocument, ProductKitDocType
 from app.models.kit_publication import KitPublication
 from app.models.notification import Notification, NotificationType
 from app.models.document_chunk import DocumentChunk, DocCategory
+from app.models.knowledge_document import KnowledgeDocument, Blob, MessageAttachment
 from app.models.feedback import Feedback
 from app.models.change_request_context import ChangeRequestContext
 from app.models.clarification import Clarification

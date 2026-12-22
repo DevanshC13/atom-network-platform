@@ -13,6 +13,7 @@ from __future__ import annotations
 import logging
 from collections.abc import Iterable
 
+from sqlalchemy.exc import SQLAlchemyError
 from sqlalchemy.orm import Session
 
 from app.core.config import settings
@@ -52,16 +53,16 @@ def _drop_graph_nodes(db: Session, ids: list[str]) -> None:
             listed = ", ".join(escape_cypher_literal(i) for i in batch)
             run_cypher(db, f"MATCH (n) WHERE n.chunk_id IN [{listed}] DETACH DELETE n")
         db.commit()
-    except Exception:
+    except SQLAlchemyError:
         db.rollback()
         logger.warning("purge: graph nodes for %d chunk(s) were not removed", len(ids), exc_info=True)
 
 
 def _invalidate_bm25() -> None:
+    import redis
     try:
-        import redis
         redis.from_url(settings.redis_url, socket_timeout=0.5).incr("bm25:generation")
-    except Exception:
+    except (redis.RedisError, ValueError):
         logger.warning("purge: BM25 index not invalidated; it stays stale until the next ingest or restart")
 
 

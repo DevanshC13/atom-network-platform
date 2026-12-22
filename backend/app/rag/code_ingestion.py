@@ -827,6 +827,18 @@ def _expand_per_window_if_enabled(raw_chunks: list[dict]) -> list[dict]:
 
 # ── Ingestion entrypoint ───────────────────────────────────────────────────────
 
+def _link_documents(db: Session) -> None:
+    """Give the chunks just written their source documents. Best-effort: the chunks are already committed."""
+    from sqlalchemy.exc import SQLAlchemyError
+
+    from app.rag.documents import link_unlinked_chunks
+    try:
+        link_unlinked_chunks(db)
+    except SQLAlchemyError as e:
+        db.rollback()
+        logger.warning("Could not link code chunks to documents (%s); the next ingest retries", e)
+
+
 def ingest_codebase(
     db: Session,
     change_request_id: str,
@@ -936,6 +948,7 @@ def ingest_codebase(
 
     db.commit()
     logger.info("Code RAG: stored %d chunks for change_request_id=%s", total_stored, change_request_id)
+    _link_documents(db)
     return {"files_fetched": len(java_files), "chunks_stored": total_stored}
 
 
@@ -1072,6 +1085,7 @@ def ingest_repo(
         logger.warning("Could not record indexed SHA for repo_id=%s (%s) — staleness will "
                        "conservatively report the repo stale until the next ingest", repo_id, e)
 
+    _link_documents(db)
     return {"files_fetched": len(java_files), "chunks_stored": total_stored}
 
 
@@ -1314,6 +1328,7 @@ def ingest_polyglot_repo(
         "Polyglot indexing: stored %d chunks (%s) for repo=%s repo_id=%s",
         total_stored, by_language_stored, repo, repo_id,
     )
+    _link_documents(db)
     return {
         "files_fetched": len(files),
         "chunks_stored": total_stored,
@@ -1808,6 +1823,7 @@ def ingest_polyglot_repo_incremental(
         _persist_repo_state_sha(db, repo_id, new_sha, branch=branch)
 
     db.commit()
+    _link_documents(db)
     return {
         "files_fetched":   len(files),
         "files_unchanged": len(unchanged),
