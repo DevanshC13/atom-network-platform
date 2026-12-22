@@ -1,0 +1,255 @@
+# Copyright 2026 The ATOM Authors
+# SPDX-License-Identifier: MIT
+"""Negotiation read model for the certification console (``/api/cert-console/rollouts/{id}/…``).
+
+Shapes follow ``frontend/src/pages/Certification/Console/common/mock/rolloutApi.js``
+(``listRequests`` and ``getKitOverview``).
+
+Sources, all existing tables:
+
+* kit ships  — outbound ``change_communication`` A2A messages that reached the partner
+               (``payload.payload.kit_version`` is the version).
+* stage      — ``change_requests.negotiation_frozen_at`` / ``negotiation_round_states``.
+* requests   — open partner ``counter_proposals`` (grouped by ``negotiation_clusters`` once
+               the clusterer has run), unanswered partner queries, open ``blockers``.
+
+Request keys carry what the decide call needs, so the frontend never looks anything up:
+``cluster:<id>`` · ``cp:<partner>:<cp id>`` · ``question:<partner>:<channel>:<correlation>`` ·
+``blocker:<partner>:<blocker id>``.
+"""
+from __future__ import annotations
+
+from collections import defaultdict
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.change_request import ChangeRequest
+from app.models.phase_c import (
+    ORIGINATOR_AUTHORITY, A2AMessage, Blocker, BlockerStatus, CounterProposal,
+    CounterProposalStatus, NegotiationCluster, NegotiationClusterMember,
+    NegotiationRoundState, PartnerAgent,
+)
+
+_UNANSWERED = ("submitted", "working")
+_REACHED = ("delivered", "completed")
+# Dispositions the classifier settled on its own. ``escalated_to_pm`` is the opposite: a person decides.
+_AUTO = ("auto_accepted", "auto_rejected")
+
+
+def _iso(d: datetime | None) -> str | None:
+    if d is None:
+        return None
+    if d.tzinfo is None:
+        d = d.replace(tzinfo=timezone.utc)
+    return d.isoformat()
+
+
+def _sval(v) -> str:
+    return v.value if hasattr(v, "value") else str(v)
+
+
+def _inner(payload) -> dict:
+    p = payload or {}
+    return p["payload"] if isinstance(p.get("payload"), dict) else p
+
+
+def _kit_version(payload) -> int:
+    try:
+        return int(_inner(payload).get("kit_version") or 1)
+    except (TypeError, ValueError):
+        return 1
+
+
+def _kit_items(inner: dict) -> int:
+    kit = inner.get("product_kit")
+    if isinstance(kit, dict):
+        kit = kit.get("documents")
+    return len(kit) if isinstance(kit, list) else 0
+
+
+def is_chat_shadow(cp: CounterProposal) -> bool:
+    """The counter-proposal the authority mints for a partner's chat question: a copy of the
+    query payload (it carries the query's ``query_id``). A real request from the partner's
+    counter-proposal form carries ``counter_proposal_id`` instead. It is the same message as
+    the question, so it is not listed as a request of its own."""
+    p = cp.payload if isinstance(cp.payload, dict) else {}
+    return cp.originator == "partner" and bool(p.get("query_id")) and not p.get("counter_proposal_id")
+
+
+def query_channel(row: A2AMessage) -> str:
+    """``cert`` or ``general`` — the ``kind`` the reply endpoint takes."""
+    if row.task_type == "cert_query":
+        return "cert"
+    return "cert" if str(_inner(row.payload).get("phase") or "").strip().lower() == "cert" else "general"
+
+
+def query_correlation(row: A2AMessage) -> str:
+    raw = row.payload or {}
+    return _inner(raw).get("correlation_id") or raw.get("correlation_id") or row.id
+
+
+class Negotiation:
+    """One change's negotiation state, loaded with a handful of queries."""
+
+    def __init__(self, db: Session, cr: ChangeRequest):
+        self.db, self.cr = db, cr
+        cid = cr.id
+        self.names = {p.id: p.name for p in db.scalars(select(PartnerAgent))}
+        self.ships_msgs = db.scalars(select(A2AMessage).where(
+            A2AMessage.change_request_id == cid, A2AMessage.task_type == "change_communication",
+            A2AMessage.direction == "outbound", A2AMessage.status.in_(_REACHED),
+        ).order_by(A2AMessage.created_at.asc())).all()
+        self.rounds = db.scalars(select(NegotiationRoundState).where(
+            NegotiationRoundState.change_request_id == cid)).all()
+        self.all_cps = db.scalars(select(CounterProposal).where(
+            CounterProposal.change_request_id == cid).order_by(CounterProposal.created_at.asc())).all()
+        self.cps = [cp for cp in self.all_cps if not is_chat_shadow(cp)]
+        self.clusters = {c.id: c for c in db.scalars(select(NegotiationCluster).where(
+            NegotiationCluster.change_request_id == cid))}
+        self.cluster_of: dict[str, str] = {}
+        if self.clusters:
+            for m in db.scalars(select(NegotiationClusterMember).where(
+                    NegotiationClusterMember.cluster_id.in_(list(self.clusters)))):
+                self.cluster_of[m.counter_proposal_id] = m.cluster_id
+        self.blockers = db.scalars(select(Blocker).where(
+            Blocker.change_request_id == cid, Blocker.status == BlockerStatus.OPEN,
+        ).order_by(Blocker.created_at.asc())).all()
+        self.queries = db.scalars(select(A2AMessage).where(
+            A2AMessage.change_request_id == cid, A2AMessage.direction == "inbound",
+            A2AMessage.task_type.in_(["query", "cert_query"]), A2AMessage.status.in_(_UNANSWERED),
+        ).order_by(A2AMessage.created_at.asc())).all()
+
+    def partner(self, pid: str) -> dict:
+        return {"id": pid, "name": self.names.get(pid, "Unknown partner"), "orgId": ""}
+
+    @property
+    def version(self) -> int:
+        return self.cr.negotiation_version or 1
+
+    def stage(self) -> str:
+        if self.cr.negotiation_frozen_at:
+            return "frozen"
+        if any(r.status == "open" for r in self.rounds):
+            return "round_open"
+        if self.ships_msgs or self.rounds:
+            return "round_closed"
+        return "not_shipped"
+
+    def ships(self) -> list[dict]:
+        by_v: dict[int, dict] = {}
+        for m in self.ships_msgs:
+            v = _kit_version(m.payload)
+            inner = _inner(m.payload)
+            s = by_v.setdefault(v, {
+                "version": v, "at": m.created_at, "by": "Authority", "partners": set(),
+                "items": _kit_items(inner),
+                "changes": [inner["revision_summary"]] if v > 1 and inner.get("revision_summary") else [],
+            })
+            s["partners"].add(m.partner_id)
+        return [{**s, "at": _iso(s["at"]), "partners": len(s["partners"])}
+                for s in sorted(by_v.values(), key=lambda s: s["version"])]
+
+    # ── requests ───────────────────────────────────────────────────────────
+    def _rec(self, cl: NegotiationCluster | None) -> dict | None:
+        if not cl or not cl.ai_recommendation:
+            return None
+        v = str(cl.ai_recommendation).lower()
+        verdict = next((x for x in ("accept", "modify", "reject") if x in v), None)
+        return {"verdict": verdict, "why": cl.ai_summary or "", "modifyTo": None} if verdict else None
+
+    def _open_cp(self, cp: CounterProposal) -> bool:
+        return cp.status == CounterProposalStatus.OPEN and cp.originator != ORIGINATOR_AUTHORITY
+
+    def open_items(self) -> list[dict]:
+        if self.stage() == "not_shipped":
+            return []
+        groups: dict[str, list[CounterProposal]] = defaultdict(list)
+        for cp in self.cps:
+            if not self._open_cp(cp):
+                continue
+            cl = self.cluster_of.get(cp.id)
+            groups[f"cluster:{cl}" if cl else f"cp:{cp.partner_id}:{cp.id}"].append(cp)
+        items = []
+        for key, cps in groups.items():
+            cl = self.clusters.get(key[8:]) if key.startswith("cluster:") else None
+            first = cps[0]
+            pids = list(dict.fromkeys(cp.partner_id for cp in cps))
+            payload = first.payload if isinstance(first.payload, dict) else {}
+            items.append({
+                "key": key, "kind": "shared" if len(pids) > 1 else "single",
+                "topic": (cl.topic_summary if cl and cl.topic_summary else None) or (first.justification or "Request")[:160],
+                "ask": payload.get("proposed_value") or payload.get("ask") or first.justification or "",
+                "rec": self._rec(cl), "declined": None, "pair": None,
+                "conflictsWith": self.clusters[cl.conflict_with_cluster_id].topic_summary
+                if cl and cl.conflict_with_cluster_id in self.clusters else None,
+                "banks": [self.partner(p) for p in pids], "count": len(pids),
+            })
+        items.sort(key=lambda x: (-x["count"], x["topic"]))
+        questions = [{
+            "key": f"question:{q.partner_id}:{query_channel(q)}:{query_correlation(q)}", "kind": "question",
+            "topic": (_inner(q.payload).get("message") or _inner(q.payload).get("question") or "").strip()[:400]
+            or "(empty question)",
+            "draft": "", "unknown": False, "banks": [self.partner(q.partner_id)], "count": 1, "rec": None,
+        } for q in self.queries]
+        blockers = [{
+            "key": f"blocker:{b.partner_id}:{b.id}", "kind": "blocker", "topic": b.description,
+            "banks": [self.partner(b.partner_id)], "count": 1, "rec": None,
+        } for b in self.blockers]
+        return items + questions + blockers
+
+    def decided(self) -> list[dict]:
+        out, seen = [], set()
+        for cp in self.cps:
+            if cp.status == CounterProposalStatus.OPEN or cp.originator == ORIGINATOR_AUTHORITY or not cp.resolved_at:
+                continue
+            if (cp.auto_disposition or "") in _AUTO:
+                continue
+            cl = self.cluster_of.get(cp.id)
+            if cl and cl in seen:
+                continue
+            seen.add(cl)
+            members = [x for x in self.cps if self.cluster_of.get(x.id) == cl] if cl else [cp]
+            c = self.clusters.get(cl) if cl else None
+            out.append({
+                "key": f"cluster:{cl}" if cl else f"cp:{cp.partner_id}:{cp.id}",
+                "verdict": {"accepted": "accept", "rejected": "reject", "countered_back": "modify"}.get(
+                    _sval(cp.status), _sval(cp.status)),
+                "note": cp.resolution_text, "at": _iso(cp.resolved_at),
+                "topic": (c.topic_summary if c and c.topic_summary else None) or (cp.justification or "")[:160],
+                "count": len({m.partner_id for m in members}), "counter": False, "answers": None, "late": [],
+            })
+        out.sort(key=lambda d: d["at"] or "", reverse=True)
+        return out
+
+    def auto(self) -> list[dict]:
+        return [{
+            "key": f"auto:{cp.id}", "topic": (cp.justification or "")[:160],
+            "how": f"{cp.auto_disposition.split('_')[1].capitalize()} automatically"
+                   + (f" · {cp.brd_classification}" if cp.brd_classification else ""),
+            "count": 1,
+        } for cp in self.cps if (cp.auto_disposition or "") in _AUTO]
+
+    def kit_changes(self) -> list[dict]:
+        """Accepted or counter-offered requests decided since the current version went out."""
+        last = max((m.created_at for m in self.ships_msgs if _kit_version(m.payload) == self.version), default=None)
+        since = _iso(last)
+        return [{"key": d["key"], "banks": d["count"],
+                 "change": d["topic"] + (f" ({d['note']})" if d["verdict"] == "modify" and d["note"] else "")}
+                for d in self.decided() if d["verdict"] in ("accept", "modify")
+                and (since is None or (d["at"] and d["at"] > since))]
+
+
+def requests_view(n: Negotiation) -> dict:
+    stage = n.stage()
+    return {
+        "version": n.version, "stage": stage, "canDecide": stage in ("round_open", "round_closed"),
+        "open": n.open_items(), "decided": n.decided(), "auto": [] if stage == "not_shipped" else n.auto(),
+    }
+
+
+def kit_overview(n: Negotiation) -> dict:
+    stage = n.stage()
+    return {"version": n.version, "stage": stage, "ships": list(reversed(n.ships())),
+            "next": [] if stage in ("not_shipped", "frozen") else n.kit_changes()}

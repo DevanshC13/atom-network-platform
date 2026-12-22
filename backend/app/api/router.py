@@ -36,6 +36,7 @@ from app.api.assignment_actions import router as assignment_actions_router
 from app.api.a2a_logs import router as a2a_logs_router
 from app.api.notifications import router as notifications_router
 from app.api.negotiation_mgmt import router as negotiation_mgmt_router
+from app.api.cert_console import router as cert_console_router
 # Feasibility Resolver — admin-edited the Authority policy doc (R1).
 from app.api.authority_policy import router as authority_policy_router
 # Feasibility Resolver — recommendation endpoints (R2).
@@ -90,6 +91,7 @@ api_router.include_router(assignment_actions_router)
 api_router.include_router(a2a_logs_router)
 api_router.include_router(notifications_router)
 api_router.include_router(negotiation_mgmt_router)
+api_router.include_router(cert_console_router)
 api_router.include_router(authority_policy_router)
 api_router.include_router(resolver_router)
 api_router.include_router(kit_publications_router)

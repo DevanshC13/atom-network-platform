@@ -72,6 +72,13 @@ def _query_row_in_channel(row, kind: str) -> bool:
     return is_cert if kind == "cert" else not is_cert
 
 
+def _query_correlation(row) -> str | None:
+    """The partner's correlation_id on an inbound query A2A row (either payload shape)."""
+    raw = row.payload or {}
+    inner = raw.get("payload") if isinstance(raw.get("payload"), dict) else raw
+    return (inner or {}).get("correlation_id") or raw.get("correlation_id")
+
+
 # ── Schemas ───────────────────────────────────────────────────────────────────
 
 class AssignPartnersRequest(BaseModel):
@@ -1222,6 +1229,10 @@ async def approve_and_respond(
         )
     ).all()
     pending = [p for p in _pending_rows if _query_row_in_channel(p, kind)]
+    if body.query_correlation_id and correlation_id == body.query_correlation_id:
+        # A reply aimed at one query answers that query only; the partner's other
+        # open questions stay open instead of disappearing from every inbox unanswered.
+        pending = [p for p in pending if _query_correlation(p) == correlation_id]
     for p in pending:
         p.status = "completed"
 
@@ -1245,6 +1256,10 @@ async def approve_and_respond(
         if body.counter_proposal_id:
             _q = _q.where(CounterProposal.id == body.counter_proposal_id)
         open_cps = db.scalars(_q).all()
+        if not body.counter_proposal_id and body.query_correlation_id and correlation_id == body.query_correlation_id:
+            # A reply aimed at one query settles only the copy minted for that query
+            # (ensure_cp_for_query carries its query_id), never the partner's other asks.
+            open_cps = [cp for cp in open_cps if (cp.payload or {}).get("query_id") == correlation_id]
         for cp in open_cps:
             # ACCEPTED is the only non-OPEN status that unblocks progression;
             # in the unified model it means "answered/resolved by the PM reply".
