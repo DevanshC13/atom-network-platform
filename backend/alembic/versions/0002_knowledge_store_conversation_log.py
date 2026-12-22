@@ -254,6 +254,25 @@ def _backfill_messages() -> None:
         ) x
         WHERE m.id = x.message_id
     """)
+    # The same links the before_flush hook in app/models/phase_c.py makes for new
+    # rows: a draft or sent reply points at the latest earlier partner message with
+    # its correlation id (or counter-proposal); a sent reply also at its draft.
+    for column, key, source_role, which in (
+        ("reply_to_id", "correlation_id", "partner",
+         "m.role IN ('ai_draft', 'po_approved') AND m.correlation_id IS NOT NULL"),
+        ("reply_to_id", "counter_proposal_id", "partner",
+         "m.role IN ('ai_draft', 'po_approved') AND m.correlation_id IS NULL AND m.counter_proposal_id IS NOT NULL"),
+        ("draft_of_id", "correlation_id", "ai_draft",
+         "m.role = 'po_approved' AND m.correlation_id IS NOT NULL"),
+    ):
+        op.execute(f"""
+            UPDATE negotiation_messages m SET {column} = (
+                SELECT s.id FROM negotiation_messages s
+                WHERE s.thread_id = m.thread_id AND s.role = '{source_role}'
+                  AND s.{key} = m.{key} AND s.seq < m.seq
+                ORDER BY s.seq DESC LIMIT 1)
+            WHERE m.{column} IS NULL AND {which}
+        """)
     op.execute("ALTER TABLE negotiation_messages DROP CONSTRAINT IF EXISTS uq_negotiation_messages_thread_seq")
     op.create_unique_constraint("uq_negotiation_messages_thread_seq", "negotiation_messages", ["thread_id", "seq"])
 

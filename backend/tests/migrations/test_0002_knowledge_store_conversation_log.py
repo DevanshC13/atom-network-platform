@@ -59,8 +59,9 @@ INSERT INTO a2a_messages (id, change_request_id, partner_id, direction, task_typ
             '{"payload": {"message": "q", "correlation_id": "corr-1"}}', now());
 INSERT INTO negotiation_messages (id, thread_id, role, content, approved_by, correlation_id, created_at)
     VALUES ('m1', 't-old', 'partner',     'first question', NULL, 'corr-1', now() - interval '3 hours'),
-           ('m2', 't-new', 'ai_draft',    'draft',          NULL, NULL,     now() - interval '2 hours'),
-           ('m3', 't-new', 'po_approved', 'answer',         'u1', NULL,     now() - interval '1 hour');
+           ('m2', 't-new', 'ai_draft',    'draft',          NULL, 'corr-1', now() - interval '2 hours'),
+           ('m3', 't-new', 'po_approved', 'answer',         'u1', 'corr-1', now() - interval '1 hour'),
+           ('m4', 't-new', 'po_approved', 'unprompted',     'u1', NULL,     now() - interval '30 minutes');
 
 INSERT INTO document_chunks (id, source_file, doc_category, content, chunk_index, metadata, created_at) VALUES
     ('k1', 'network_product_docs/a.md',      'network_product_doc', 'x', 0, '{}', now()),
@@ -93,7 +94,11 @@ def test_upgrade_backfills_and_merges_then_downgrades(scratch_url):
             ("m1", "t-old", 1, "inbound", None, "a1"),
             ("m2", "t-old", 2, "internal", None, None),
             ("m3", "t-old", 3, "outbound", "u1", None),
+            ("m4", "t-old", 4, "outbound", "u1", None),
         ]
+        # Drafts and replies point at their question; the reply also at its draft.
+        assert _rows(c, "SELECT id, reply_to_id, draft_of_id FROM negotiation_messages ORDER BY seq") == [
+            ("m1", None, None), ("m2", "m1", None), ("m3", "m1", "m2"), ("m4", None, None)]
 
         docs = {(r.source_type, r.source_ref, r.origin, r.change_request_id): r.id for r in _rows(c,
                 "SELECT id, source_type, source_ref, origin, change_request_id FROM knowledge_documents")}

@@ -12,6 +12,12 @@ Each message becomes one `knowledge_documents` row (`source_type`
 citation id) with the change and partner of its thread, so only a retrieval
 scoped to that partner can see it (app/rag/scope.py).
 
+A sent answer is indexed together with the question it replies to
+(`reply_to_id`). On its own an answer rarely repeats the question's words
+("Only from 203.0.113.0/24." for "which IP ranges?"), so it ranked below the
+question or was dropped by the keyword-overlap filter. The citation stays
+the answer's own id.
+
 `reindex_missing` is the only trigger: a Celery beat sweep runs it every
 minute and indexes whatever has no document yet, so a crash or an embedding
 outage just means the next sweep picks the message up.
@@ -34,6 +40,7 @@ logger = logging.getLogger(__name__)
 
 SOURCE_PREFIX = "nm:"
 ONE_CHUNK_MAX_CHARS = 1500
+QUESTION_MAX_CHARS = 600
 REDACTED = "[removed at the partner's request]"
 _INDEXED_ROLES = (NegotiationRole.PARTNER, NegotiationRole.PO_APPROVED)
 
@@ -49,6 +56,21 @@ def _pieces(text: str) -> list[str]:
         return [text]
     from app.rag.chunking import _get_fallback_splitter
     return [p.strip() for p in _get_fallback_splitter().split_text(text) if p.strip()]
+
+
+def _questions(db: Session, messages: list[NegotiationMessage]) -> dict[str, str]:
+    """The partner question each sent answer replies to, trimmed, by question id."""
+    ids = {m.reply_to_id for m in messages if m.reply_to_id and m.role == NegotiationRole.PO_APPROVED}
+    if not ids:
+        return {}
+    found = {}
+    for qid, content in db.execute(
+            select(NegotiationMessage.id, NegotiationMessage.content)
+            .where(NegotiationMessage.id.in_(ids), NegotiationMessage.role == NegotiationRole.PARTNER)):
+        text = (content or "").strip()
+        if text and text != REDACTED:
+            found[qid] = text if len(text) <= QUESTION_MAX_CHARS else text[:QUESTION_MAX_CHARS].rstrip() + "…"
+    return found
 
 
 def _missing(db: Session, limit: int) -> list[str]:
@@ -81,6 +103,7 @@ def index_messages(db: Session, message_ids: list[str]) -> int:
                NegotiationMessage.role.in_(_INDEXED_ROLES),
                NegotiationMessage.event_kind.is_(None))
     ).all()
+    questions = _questions(db, [m for m, *_ in rows])
 
     indexed = 0
     for msg, thread, partner_name, change_title in rows:
@@ -88,7 +111,9 @@ def index_messages(db: Session, message_ids: list[str]) -> int:
         if not body or body == REDACTED:
             continue
         header = f"[{partner_name} / {change_title or thread.change_request_id} / {msg.created_at:%Y-%m-%d}]"
-        texts = [f"{header}\n{piece}" for piece in _pieces(body)]
+        question = questions.get(msg.reply_to_id)
+        prefix = f"{header}\nQuestion: {question}\nAnswer: " if question else f"{header}\n"
+        texts = [prefix + piece for piece in _pieces(body)]
         vectors = embed_texts(texts)
         if any(not any(v) for v in vectors):
             # embed_texts answers a failure with a zero vector, which no query can
@@ -108,7 +133,8 @@ def index_messages(db: Session, message_ids: list[str]) -> int:
                         content=text, embedding=vector, chunk_index=i, document_id=doc.id,
                         change_request_id=doc.change_request_id, partner_id=doc.partner_id,
                         metadata_={"message_id": msg.id, "thread_kind": thread.kind,
-                                   "role": msg.role.value, "sent_at": msg.created_at.isoformat()},
+                                   "role": msg.role.value, "sent_at": msg.created_at.isoformat(),
+                                   "reply_to_id": msg.reply_to_id if question else None},
                     ))
         except IntegrityError:
             logger.info("conversation index: message %s was indexed concurrently", msg.id)

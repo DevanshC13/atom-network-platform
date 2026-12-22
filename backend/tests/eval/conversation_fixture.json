@@ -7,19 +7,19 @@
       "id": "eval-partner-aster",
       "name": "Aster Co",
       "messages": [
-        {"role": "partner", "content": "If our endpoint answers 503, does the order status webhook retry, and how many attempts before you give up?"},
-        {"role": "ai_draft", "content": "Draft: retries are unlimited until the endpoint recovers."},
-        {"role": "po_approved", "content": "Yes. The webhook retries five times with exponential backoff starting at 30 seconds, then marks the delivery failed and alerts your contact."},
-        {"role": "partner", "content": "Our firewall only admits inbound traffic from a fixed allow-list. Which source IP ranges will the webhooks come from?"},
-        {"role": "po_approved", "content": "Webhooks are sent only from 203.0.113.0/24. The range is stable and any change is announced 30 days ahead."}
+        {"role": "partner", "correlation": "retry", "content": "If our endpoint answers 503, does the order status webhook retry, and how many attempts before you give up?"},
+        {"role": "ai_draft", "correlation": "retry", "content": "Draft: retries are unlimited until the endpoint recovers."},
+        {"role": "po_approved", "correlation": "retry", "content": "Yes. The webhook retries five times with exponential backoff starting at 30 seconds, then marks the delivery failed and alerts your contact."},
+        {"role": "partner", "correlation": "ranges", "content": "Our firewall only admits inbound traffic from a fixed allow-list. Which source IP ranges will the webhooks come from?"},
+        {"role": "po_approved", "correlation": "ranges", "content": "Webhooks are sent only from 203.0.113.0/24. The range is stable and any change is announced 30 days ahead."}
       ]
     },
     {
       "id": "eval-partner-birch",
       "name": "Birch Co",
       "messages": [
-        {"role": "partner", "content": "We would like to batch acknowledgements. Is a nightly reconciliation file acceptable instead of acknowledging each event?"},
-        {"role": "po_approved", "content": "A nightly reconciliation file is acceptable if it arrives before 02:00 and lists every event id received that day."},
+        {"role": "partner", "correlation": "batch", "content": "We would like to batch acknowledgements. Is a nightly reconciliation file acceptable instead of acknowledging each event?"},
+        {"role": "po_approved", "correlation": "batch", "content": "A nightly reconciliation file is acceptable if it arrives before 02:00 and lists every event id received that day."},
         {"role": "partner", "content": "Does the order status webhook retry when we return 503? We need the attempt count for capacity planning."}
       ]
     }

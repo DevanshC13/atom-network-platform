@@ -289,7 +289,8 @@ def _seed_fixture(db, fx: dict) -> list[str]:
         for i, m in enumerate(p["messages"]):
             mid = f"{p['id']}-{i}"
             db.add(NegotiationMessage(id=mid, thread_id=thread_id,
-                                      role=NegotiationRole(m["role"]), content=m["content"]))
+                                      role=NegotiationRole(m["role"]), content=m["content"],
+                                      correlation_id=f"{p['id']}-{m['correlation']}" if m.get("correlation") else None))
             db.flush()
             ids.append(mid)
     db.commit()

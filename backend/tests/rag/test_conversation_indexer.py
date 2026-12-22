@@ -35,9 +35,9 @@ def _seed(s):
 
     def msg(mid, pid, role, content, **kw):
         s.add(NegotiationMessage(id=mid, thread_id=f"t-{pid}", role=role, content=content, **kw))
-    msg("q1", "p-1", NegotiationRole.PARTNER, "Does the escalation API need a separate callback endpoint?")
+    msg("q1", "p-1", NegotiationRole.PARTNER, "Does the escalation API need a separate callback endpoint?", correlation_id="c-1")
     msg("d1", "p-1", NegotiationRole.AI_DRAFT, "Draft: reuse the dispute callback.")
-    msg("a1", "p-1", NegotiationRole.PO_APPROVED, "Confirmed.")
+    msg("a1", "p-1", NegotiationRole.PO_APPROVED, "Confirmed.", correlation_id="c-1")
     msg("e1", "p-1", NegotiationRole.PARTNER, "Release freeze until January.", event_kind="proposal")
     msg("q2", "p-2", NegotiationRole.PARTNER, "Does the escalation API need a separate callback endpoint?")
     s.commit()
@@ -93,6 +93,35 @@ def test_chunks_carry_the_threads_scope_and_a_readable_header(db):
         DocumentChunk.id.in_(allowed_ids(db, ids, RetrievalScope("cr-1", "p-1"))))}
     assert sees == {"nm:q1", "nm:a1"}
     assert allowed_ids(db, ids, None) == set(), "no scope means no partner conversation"
+
+
+def test_a_sent_answer_carries_the_question_it_answers(db):
+    from app.rag.conversation_indexer import reindex_missing
+
+    db.add(NegotiationMessage(id="a2", thread_id="t-p-2", role=NegotiationRole.PO_APPROVED, content="Not needed."))
+    db.commit()
+    reindex_missing(db)
+    a1 = db.query(DocumentChunk).filter(DocumentChunk.source_file == "nm:a1").one()
+    assert "Question: Does the escalation API need a separate callback endpoint?\nAnswer: Confirmed." in a1.content
+    assert a1.metadata_["reply_to_id"] == "q1"
+    a2 = db.query(DocumentChunk).filter(DocumentChunk.source_file == "nm:a2").one()
+    assert "Question:" not in a2.content and a2.metadata_["reply_to_id"] is None, "unlinked answers stand alone"
+    q1 = db.query(DocumentChunk).filter(DocumentChunk.source_file == "nm:q1").one()
+    assert "Answer:" not in q1.content, "the question is still indexed on its own"
+
+
+def test_a_long_question_is_trimmed_in_the_answers_chunk(db):
+    from app.rag.conversation_indexer import QUESTION_MAX_CHARS, reindex_missing
+
+    db.add(NegotiationMessage(id="q9", thread_id="t-p-1", role=NegotiationRole.PARTNER,
+                              content="word " * QUESTION_MAX_CHARS, correlation_id="c-9"))
+    db.add(NegotiationMessage(id="a9", thread_id="t-p-1", role=NegotiationRole.PO_APPROVED,
+                              content="Short answer.", correlation_id="c-9"))
+    db.commit()
+    reindex_missing(db)
+    a9 = db.query(DocumentChunk).filter(DocumentChunk.source_file == "nm:a9").one()
+    question = a9.content.split("Question: ", 1)[1].split("\nAnswer: ")[0]
+    assert len(question) <= QUESTION_MAX_CHARS + 1 and question.endswith("…")
 
 
 def test_a_failed_embedding_leaves_the_message_for_the_next_sweep(db, monkeypatch):
