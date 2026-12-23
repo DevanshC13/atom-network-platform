@@ -43,6 +43,9 @@ class SuggestionsUnavailable(Exception):
     """The model could not be asked; the message says so in words a person can act on."""
 
 TOP_K = 8
+# Cosine similarity, calibrated on nomic-embed-text: questions about what a passage answers
+# scored 0.69 and above, unrelated questions 0.55 and below. Recalibrate with another embedder.
+MIN_SIMILARITY = 0.6
 MAX_SUGGESTIONS = 3
 EXCERPT_CHARS = 320
 CONTEXT_LINES = 6
@@ -74,8 +77,12 @@ def _describe(db: Session, rows: list[dict], cr_id: str, partner_id: str) -> lis
         text = r.get("content") or ""
         if chunk is not None and chunk.partner_id == partner_id:
             sent = (chunk.metadata_ or {}).get("sent_at", "")[:10]
-            label, where = f"Earlier message{' · ' + sent if sent else ''}", "This conversation"
-            text = text.split("\n", 1)[1] if text.startswith("[") and "\n" in text else text
+            text = _body(text)
+            # A sent answer is indexed with its question (conversation_indexer); the answer is the evidence.
+            question, sep, answer = text.partition("\nAnswer: ")
+            kind = "Earlier answer" if sep and question.startswith("Question: ") else "Earlier message"
+            text = answer if kind == "Earlier answer" else text
+            label, where = f"{kind}{' · ' + sent if sent else ''}", "This conversation"
         else:
             label = (doc.title if doc is not None and doc.title else r["source_file"].rsplit("/", 1)[-1])
             where = "This change" if chunk is not None and chunk.change_request_id == cr_id else "Knowledge base"
@@ -111,6 +118,22 @@ def _validate(raw: dict | None, n_sources: int) -> list[dict]:
     return out[:MAX_SUGGESTIONS]
 
 
+def _body(text: str) -> str:
+    """A conversation chunk without its "[partner / change / date]" header line."""
+    return text.split("\n", 1)[1] if text.startswith("[") and "\n" in text else text
+
+
+def _plain(text: str) -> str:
+    return " ".join(text.lower().split())
+
+
+def _relevant(row: dict) -> bool:
+    """Retrieval always returns the nearest passages, related or not, and a model shown only
+    unrelated ones still writes a reply and cites them. So a passage must be close in meaning
+    or share a rare term (a positive BM25 score: an error code, a field name)."""
+    return (row.get("dense_score") or 0) >= MIN_SIMILARITY or (row.get("bm25_score") or 0) > 0
+
+
 async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str, message: str,
                   message_log_id: str | None, context: list[dict], variant: int = 0) -> dict:
     """{notFound, searched, suggestions: [{text, sources: [{id, label, where, excerpt}]}]}."""
@@ -119,8 +142,11 @@ async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str
 
     covered = searched(db, cr_id, partner_name)
     own = f"nm:{message_log_id}" if message_log_id else None
-    rows = [r for r in retrieve(message, db, top_k=TOP_K + 1, scope=RetrievalScope(cr_id, partner_id))
-            if r.get("source_file") != own][:TOP_K]
+    # A partner who asks again leaves copies of the question in the index. They match best and
+    # prove nothing, so they would crowd out the answers; the question's own chunk goes too.
+    asked = _plain(message)
+    rows = [r for r in retrieve(message, db, top_k=TOP_K * 2, scope=RetrievalScope(cr_id, partner_id))
+            if r.get("source_file") != own and _plain(_body(r.get("content") or "")) != asked and _relevant(r)][:TOP_K]
     if not rows:
         return {"notFound": True, "searched": covered, "suggestions": []}
     sources = _describe(db, rows, cr_id, partner_id)
@@ -135,6 +161,8 @@ async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str
             f"Passages:\n{passages}")
     if variant:
         user += f"\n\nThis is request {variant + 1} for this message: phrase the suggestions differently from before."
+    # Repeated last: small models drop the system prompt's output format once the prompt is long.
+    user += '\n\nAnswer with the JSON object only: {"not_found": ..., "suggestions": [{"text": ..., "sources": [...]}]}'
     try:
         raw = await call_llm_structured(
             load_prompt("agents/reply_suggester/system.md") + "\n\n" + ANTI_INJECTION_CLAUSE, user,

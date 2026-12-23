@@ -11,9 +11,10 @@ import pytest
 from app.agents import reply_suggester as rs
 
 CHUNKS = [
-    {"id": "k1", "source_file": "nm:old-answer", "content": "[Olive / Webhooks / 2026-12-01]\nQuestion: Retries?\nAnswer: Five times."},
-    {"id": "k2", "source_file": "docs/retry_policy.md", "content": "Deliveries are retried five times with backoff."},
-    {"id": "k3", "source_file": "nm:target", "content": "[Olive / Webhooks / 2026-12-22]\nHow many retries?"},
+    {"id": "k1", "source_file": "nm:old-answer", "content": "[Olive / Webhooks / 2026-12-01]\nQuestion: Retries?\nAnswer: Five times.",
+     "dense_score": 0.8},
+    {"id": "k2", "source_file": "docs/retry_policy.md", "content": "Deliveries are retried five times with backoff.", "dense_score": 0.7},
+    {"id": "k3", "source_file": "nm:target", "content": "[Olive / Webhooks / 2026-12-22]\nHow many retries?", "dense_score": 0.95},
 ]
 
 
@@ -142,9 +143,40 @@ def test_sources_say_where_they_come_from(monkeypatch):
         ("k-nm", "nm:m1", "[Olive / Webhooks / 2026-12-01]\nQuestion: Retries?\nAnswer: Five."),
         ("k-cr", "artifacts/cr-1/tsd.md", "Backoff doubles."), ("k-kb", "kb/retry.md", "Five retries."))]
     nm, cr, kb = rs._describe(db, rows, "cr-1", "p-1")
-    assert (nm["label"], nm["where"], nm["excerpt"]) == ("Earlier message · 2026-12-01", "This conversation",
-                                                          "Question: Retries? Answer: Five.")
+    assert (nm["label"], nm["where"], nm["excerpt"]) == ("Earlier answer · 2026-12-01", "This conversation", "Five.")
     assert (cr["label"], cr["where"]) == ("tsd.md", "This change")
     assert (kb["label"], kb["where"], kb["id"]) == ("Retry policy", "Knowledge base", "kb/retry.md")
     assert rs.searched(db, "cr-1", "Olive") == ("this change’s documents (1), the earlier conversation with Olive, "
                                                 "and the shared knowledge base (1 document)")
+
+
+def test_earlier_copies_of_the_question_are_not_evidence(calls):
+    calls["rows"] = [{"id": "k0", "source_file": "nm:asked-before",
+                      "content": "[Olive / Webhooks / 2026-11-30]\nHow many  RETRIES?", "dense_score": 0.9}] + CHUNKS
+    calls["answer"] = {"not_found": True, "suggestions": []}
+    _suggest()
+    user = calls["llm"][0]["user"]
+    assert "nm:asked-before" not in user and "2026-11-30" not in user
+    assert user.count("BEGIN PASSAGE_") == 2
+
+
+def test_the_prompt_states_the_output_format_for_providers_without_tool_schemas():
+    from app.core.prompts import load_prompt
+    assert '"not_found"' in load_prompt("agents/reply_suggester/system.md")
+
+
+def test_only_passages_close_in_meaning_or_sharing_a_rare_term_reach_the_model(calls):
+    calls["rows"] = [
+        {"id": "far", "source_file": "docs/cutoff.md", "content": "Cut-off is 23:00.", "dense_score": 0.5},
+        {"id": "code", "source_file": "docs/codes.md", "content": "Z9 means insufficient funds.",
+         "dense_score": 0.3, "bm25_score": 4.2},
+    ]
+    calls["answer"] = {"not_found": True, "suggestions": []}
+    _suggest(message="What does Z9 mean?")
+    user = calls["llm"][0]["user"]
+    assert "docs/codes.md" in user and "Cut-off is 23:00" not in user
+
+    calls["llm"].clear()
+    calls["rows"] = [calls["rows"][0]]
+    assert _suggest(message="Can we move the kickoff?")["notFound"] is True
+    assert calls["llm"] == [], "unrelated passages alone: not found, no model call"
