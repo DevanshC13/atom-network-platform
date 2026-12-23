@@ -6,7 +6,7 @@ to the existing endpoint for its kind, so there is one write path per action.
 """
 from __future__ import annotations
 
-from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException
+from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
 
@@ -113,3 +113,106 @@ def rollout_remove_partner(change_id: str, partner_id: str, db: DbDep, user: Cur
         raise HTTPException(409, "Only partners that have not received the kit can be removed.")
     pc.remove_partner_assignment(change_id, partner_id, db, user)
     return {"ok": True}
+
+
+# ── Conversations: /conversations/{change_id}:{partner_id} ─────────────────
+# The router's change-access dependency only sees a `{change_id}` path
+# parameter, and a conversation id embeds the change, so each route applies the
+# same creator-or-admin rule itself.
+
+class MessageBody(BaseModel):
+    text: str
+    channel: str = "negotiation"          # negotiation | blocker | certification
+    replyTo: str | None = None
+
+
+def _pair(db, user, conv_id: str):
+    from app.core.change_access import is_creator_or_admin
+    from app.services import cert_console_conv as cv
+    cr_id, pid = cv.split_id(conv_id)
+    cr = db.get(ChangeRequest, cr_id)
+    if cr is None:
+        raise HTTPException(404, "Conversation not found")
+    if not is_creator_or_admin(user, cr):
+        raise HTTPException(403, "Not authorised for this change request")
+    p = cv.pair(db, cr_id, pid)
+    if p is None:
+        raise HTTPException(404, "Conversation not found")
+    return p
+
+
+@router.get("/conversations")
+def conversations(db: DbDep, user: CurrentUser, q: str = "", waiting: bool = False, kind: str = "", cr: str = "",
+                  ptype: str = "", sort: str = "waiting", page: int = 1, pageSize: int = Query(25, le=1000)):
+    from app.models.user import UserRole
+    from app.services import cert_console_conv as cv
+    visible = select(ChangeRequest.id)
+    if user.role != UserRole.ADMIN:
+        visible = visible.where(ChangeRequest.created_by == user.id)
+    return cv.list_conversations(db, list(db.scalars(visible)), dict(
+        q=q, waiting=waiting, kind=kind, cr=cr, ptype=ptype, sort=sort, page=page, pageSize=pageSize))
+
+
+@router.get("/conversations/{conv_id}")
+def conversation(conv_id: str, db: DbDep, user: CurrentUser):
+    return _pair(db, user, conv_id).conversation()
+
+
+@router.post("/conversations/{conv_id}/messages")
+async def conversation_send(conv_id: str, body: MessageBody, db: DbDep, user: CurrentUser):
+    """The single write path for chat the authority types to a partner.
+
+    A reply to a partner question answers exactly that message; a message with no target is a note
+    that settles nothing (`cert_console_conv.send_to_bank`). Blocker messages are interim status notes
+    through the negotiation respond endpoint."""
+    from app.api import phase_c as pc
+    from app.services import cert_console_conv as cv
+    text = (body.text or "").strip()
+    if not text:
+        raise HTTPException(422, "Message is empty")
+    p = _pair(db, user, conv_id)
+    try:
+        plan = cv.reply_plan(p, body.channel, body.replyTo)
+    except cv.Refused as e:
+        raise HTTPException(409, str(e)) from None
+    if plan["kind"] != "blocker":
+        await cv.send_to_bank(db, p.h.cr_id, p.h.partner_id, plan["kind"], text, user,
+                              correlation_id=plan.get("correlation_id"))
+        return {"ok": True, "kind": plan["kind"], "note": not plan.get("correlation_id")}
+    await pc.approve_and_respond(p.h.cr_id, p.h.partner_id, pc.NegotiationRespondRequest(
+        response_text=text, blocker_id=plan.get("blocker_id")), db, user, kind="blocker")
+    return {"ok": True, "kind": "blocker"}
+
+
+@router.post("/conversations/{conv_id}/handled")
+def conversation_handled(conv_id: str, db: DbDep, user: CurrentUser):
+    """"Mark as handled": the partner's last message needs no answer. Nothing is sent to the partner."""
+    from app.services import cert_console_conv as cv
+    p = _pair(db, user, conv_id)
+    msgs = p.messages()
+    if cv.has_open(msgs):
+        raise HTTPException(409, "Open questions, requests and blockers are settled by a reply or a decision")
+    if not cv.waiting(msgs) or not cv.mark_handled(db, p.h.cr_id, p.h.partner_id, user):
+        raise HTTPException(409, "Nothing in this conversation is waiting on you")
+    return {"ok": True}
+
+
+@router.get("/conversations/{conv_id}/suggestions")
+async def conversation_suggestions(conv_id: str, db: DbDep, user: CurrentUser, msgId: str = "", n: int = 0):
+    """Up to three cited reply drafts for one partner message (app/agents/reply_suggester.py)."""
+    from app.agents import reply_suggester
+    from app.services import cert_console_conv as cv
+    p = _pair(db, user, conv_id)
+    msgs = p.messages()
+    target = next((m for m in msgs if m["id"] == msgId), None)
+    if target is None or target["from"] != "bank" or target.get("agent"):
+        raise HTTPException(404, "No partner message with that id in this conversation")
+    if (target.get("card") or {}).get("type") == "request":
+        return {"notFound": False, "searched": "", "suggestions": []}   # decided in Negotiation, not answered
+    before = cv.said(msgs[:msgs.index(target)])
+    try:
+        return await reply_suggester.suggest(
+            db, cr_id=p.h.cr_id, partner_id=p.h.partner_id, partner_name=p.h.partner_name, message=target["text"],
+            message_log_id=p.log_of.get(msgId), context=before, variant=max(0, n))
+    except reply_suggester.SuggestionsUnavailable as e:
+        raise HTTPException(503, str(e)) from None

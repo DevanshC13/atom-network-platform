@@ -1,0 +1,425 @@
+# Copyright 2026 The ATOM Authors
+# SPDX-License-Identifier: MIT
+
+"""Conversations for the certification console: one partner on one change, id
+``<change_id>:<partner_id>``.
+
+The timeline is assembled on every read, never stored twice:
+
+  * the conversation log (``negotiation_messages``) of the pair's threads:
+    general → negotiation, blocker → blocker, cert → certification. A partner
+    row with a correlation id is a question; one linked to a counter-proposal
+    or a blocker renders as a card keyed like the Negotiation tab
+    (``cert_console_rollout.Negotiation.open_items``), so deciding in one
+    clears the other. Order and reply links come from the log's ``seq`` and
+    ``reply_to_id``;
+  * kit sends (outbound ``change_communication``) as system lines;
+  * every other A2A message of the pair as an agent row.
+
+Shapes mirror ``frontend/.../Console/common/mock/conversationApi.js``. Unread
+is computed in the browser from ``lastBankAt``. Unsent AI drafts are rows
+(``draft: True``) that never count as the authority having answered. "Mark as
+handled" is a marker row (``event_kind='handled'``).
+"""
+from __future__ import annotations
+
+from dataclasses import dataclass
+from datetime import datetime, timezone
+
+from sqlalchemy import select
+from sqlalchemy.orm import Session
+
+from app.models.change_request import ChangeRequest
+from app.models.phase_c import (
+    A2ADirection, A2AMessage, A2ATaskType, Blocker, BlockerStatus, ChangePartnerAssignment, CounterProposal,
+    CounterProposalStatus, NegotiationMessage, NegotiationRole, NegotiationThread, PartnerAgent,
+)
+from app.models.user import User
+from app.services import cert_console_rollout as ro
+from app.services.negotiation_service import get_or_create_thread
+
+CHANNEL = {"general": "negotiation", "blocker": "blocker", "cert": "certification"}
+THREAD_KIND = {v: k for k, v in CHANNEL.items()}
+# Task types already shown as chat lines (from the log) or as kit lines.
+CHAT_TASKS = {"query", "cert_query", "clarification_response", "counter_proposal", "counter_decision",
+              "blocker", "blocker_report", "blocker_status_update", "blocker_resolution", "change_communication"}
+TXN_TASKS = {"txn_request", "txn_response", "txn_ack"}
+CERT_CHANNEL_FROM = {"ready_for_certification", "certifying", "certified", "ready_for_production", "in_production"}
+CP_STATUS = {"accepted": "Accepted", "rejected": "Not accepted", "countered_back": "Counter-offer sent · waiting for the partner"}
+# A2AMessage.status of an outbound task → chat delivery state ('sent' = handed over, not yet acknowledged).
+DELIVERY = {"delivered": "delivered", "completed": "delivered", "delivery_failed": "failed", "failed": "failed",
+            "pending": "queued"}
+HANDLED = "handled"
+AUTHORITY = "Authority"
+
+
+def split_id(conv_id: str) -> tuple[str, str]:
+    cr, _, pid = (conv_id or "").partition(":")
+    return cr, pid
+
+
+def _short_payload(inner: dict) -> dict:
+    """Agent payloads for display: drop embedded files (a signed document travels base64)."""
+    return {k: v for k, v in inner.items() if not (isinstance(v, str) and len(v) > 2000)}
+
+
+@dataclass
+class Head:
+    cr_id: str
+    cr_title: str
+    partner_id: str
+    partner_name: str
+    org_id: str
+    partner_types: list
+    status: str
+
+
+def heads(db: Session, change_ids: list[str] | None = None, partner_id: str | None = None) -> list[Head]:
+    """One per partner assignment: the conversations that exist."""
+    q = (select(ChangePartnerAssignment, ChangeRequest, PartnerAgent)
+         .join(ChangeRequest, ChangeRequest.id == ChangePartnerAssignment.change_request_id)
+         .join(PartnerAgent, PartnerAgent.id == ChangePartnerAssignment.partner_id))
+    if change_ids is not None:
+        q = q.where(ChangePartnerAssignment.change_request_id.in_(change_ids))
+    if partner_id:
+        q = q.where(ChangePartnerAssignment.partner_id == partner_id)
+    return [Head(cr.id, cr.title or "Change", p.id, p.name, p.cert_agent_partner_id or "",
+                 p.partner_type or [], ro._sval(a.status))
+            for a, cr, p in db.execute(q)]
+
+
+class Pair:
+    """Everything one conversation needs, loaded once. `negotiation` is shared across a change's partners."""
+
+    def __init__(self, db: Session, h: Head, negotiation: ro.Negotiation, users: dict[str, str]):
+        self.db, self.h, self.neg, self.users = db, h, negotiation, users
+        threads = db.scalars(select(NegotiationThread).where(
+            NegotiationThread.change_request_id == h.cr_id, NegotiationThread.partner_id == h.partner_id)).all()
+        self.kind_of = {t.id: t.kind for t in threads}
+        self.nms = db.scalars(select(NegotiationMessage).where(NegotiationMessage.thread_id.in_(list(self.kind_of)))
+                              .order_by(NegotiationMessage.created_at, NegotiationMessage.seq)).all() if threads else []
+        self.a2a = db.scalars(select(A2AMessage).where(
+            A2AMessage.change_request_id == h.cr_id, A2AMessage.partner_id == h.partner_id)
+            .order_by(A2AMessage.created_at)).all()
+        self.cps = {c.id: c for c in negotiation.cps if c.partner_id == h.partner_id}
+        self.blockers = {b.id: b for b in db.scalars(select(Blocker).where(
+            Blocker.change_request_id == h.cr_id, Blocker.partner_id == h.partner_id))}
+        mine = [x for x in negotiation.open_items() if any(b["id"] == h.partner_id for b in x["banks"])]
+        self.open_q = {x["key"] for x in mine if x["kind"] == "question"}
+        self.open_cp_keys = {x["key"] for x in mine if x["kind"] != "question"}
+
+    def _cp_key(self, cp: CounterProposal) -> str:
+        cluster = self.neg.cluster_of.get(cp.id)
+        key = f"cluster:{cluster}" if cluster else f"cp:{self.h.partner_id}:{cp.id}"
+        return key
+
+    def messages(self) -> list[dict]:
+        h, out = self.h, []
+        self.log_of: dict[str, str] = {}   # shown id → negotiation_messages.id, for partner rows
+        shown: dict[str, str] = {}         # log row id → the id it is shown under
+        q_ids: dict[str, str] = {}         # correlation_id → shown id of the partner's question
+        cp_msg: dict[str, str] = {}        # counter_proposal_id → shown id of the partner's request
+        # Authority rows carry no link to the A2A task they went out as; pair them by text, in order.
+        sent: dict[str, list[A2AMessage]] = {}
+        for a in self.a2a:
+            if ro._sval(a.direction) == "outbound" and a.task_type in CHAT_TASKS:
+                inner = ro._inner(a.payload)
+                t = inner.get("response") or inner.get("notes") or inner.get("message")
+                if isinstance(t, str) and t:
+                    sent.setdefault(t, []).append(a)
+        drafts: list[NegotiationMessage] = []
+        authority_at: dict[str, datetime] = {}  # thread → when the authority last wrote (or marked it handled)
+        for m in self.nms:
+            channel = self.kind_of.get(m.thread_id, "general")
+            kind = CHANNEL.get(channel, "negotiation")
+            role = ro._sval(m.role)
+            base = {"kind": kind, "text": m.content, "at": ro._iso(m.created_at), "state": None}
+            if role == NegotiationRole.AI_DRAFT.value:
+                drafts.append(m)
+                continue
+            if role != NegotiationRole.PARTNER.value:
+                authority_at[m.thread_id] = m.created_at
+            if m.event_kind == HANDLED:
+                out.append({"id": f"handled:{m.id}", "from": "system", "handled": True, "kind": kind, "task": HANDLED,
+                            "text": f"Marked as handled by {self.users.get(m.approved_by or '', AUTHORITY)}"
+                                    " — nothing was sent to the partner",
+                            "at": ro._iso(m.created_at)})
+                continue
+            if role == NegotiationRole.PARTNER.value:
+                msg = {"id": f"nm:{m.id}", "from": "bank", "by": h.partner_name, "task": "query", **base}
+                cp = self.cps.get(m.counter_proposal_id) if m.counter_proposal_id else None
+                b = self.blockers.get(m.blocker_id) if m.blocker_id else None
+                if cp is not None:
+                    st = ro._sval(cp.status)
+                    key = self._cp_key(cp)
+                    is_open = st == "open" and key in self.open_cp_keys
+                    msg.update(task="counter_proposal", card={
+                        "type": "request", "key": key,
+                        "status": "Waiting for your decision" if is_open else CP_STATUS.get(st, st.capitalize()),
+                        "open": is_open})
+                    cp_msg.setdefault(cp.id, msg["id"])
+                elif b is not None and m.event_kind in (None, "blocker"):
+                    is_open = b.status == BlockerStatus.OPEN
+                    msg.update(task="blocker", card={
+                        "type": "blocker", "key": f"blocker:{h.partner_id}:{b.id}",
+                        "status": "Open — resolve it in Negotiation" if is_open else "Resolved", "open": is_open})
+                elif m.correlation_id and m.correlation_id not in q_ids:
+                    key = f"question:{h.partner_id}:{channel}:{m.correlation_id}"
+                    msg.update(id=f"q:{channel}:{m.correlation_id}", task="cert_query" if channel == "cert" else "query",
+                               question={"key": key, "open": key in self.open_q, "unknown": False})
+                    q_ids[m.correlation_id] = msg["id"]
+                shown[m.id] = msg["id"]
+                self.log_of[msg["id"]] = m.id
+                out.append(msg)
+            else:
+                reply = shown.get(m.reply_to_id) if m.reply_to_id else None
+                reply = reply or (q_ids.get(m.correlation_id) if m.correlation_id else None) \
+                    or (cp_msg.get(m.counter_proposal_id) if m.counter_proposal_id else None)
+                row = {"id": f"nm:{m.id}", "from": "authority",
+                       "by": self.users.get(m.author_user_id or m.approved_by or "", AUTHORITY),
+                       "task": m.event_kind or "clarification_response", "replyTo": reply, "mine": True, **base}
+                a = sent[m.content].pop(0) if sent.get(m.content) else None
+                if a is not None:
+                    # Unknown (no matching task) stays None: the UI must not imply delivered.
+                    row["state"] = DELIVERY.get(a.status, "sent")
+                    row["deliveryError"] = a.error_code
+                shown[m.id] = row["id"]
+                out.append(row)
+
+        # The unsent draft for a partner message. Shown while still useful: its question is open, or
+        # (no question to pair with) nobody at the authority has written in that thread since.
+        by_id = {x["id"]: x for x in out}
+        for m in drafts:
+            qid = (shown.get(m.reply_to_id) if m.reply_to_id else None) \
+                or (q_ids.get(m.correlation_id) if m.correlation_id else None)
+            question = (by_id.get(qid) or {}).get("question") if qid else None
+            if question is not None and not question["open"]:
+                continue
+            if not qid and m.thread_id in authority_at and authority_at[m.thread_id] >= m.created_at:
+                continue
+            out.append({"id": f"draft:{m.id}", "from": "authority", "draft": True, "by": "Atom", "task": "ai_draft",
+                        "kind": CHANNEL.get(self.kind_of.get(m.thread_id, "general"), "negotiation"),
+                        "text": m.content, "at": ro._iso(m.created_at), "state": None, "replyTo": qid})
+
+        shipped: set = set()
+        for a in self.a2a:
+            inner = ro._inner(a.payload)
+            if a.task_type == "change_communication" and ro._sval(a.direction) == "outbound":
+                v = ro._kit_version(a.payload)
+                text = (f"Kit v{v} sent again" if v in shipped else f"Kit v{v} sent · feedback window opened") if v else "Kit sent"
+                shipped.add(v)
+                out.append({"id": f"kit:{a.id}", "from": "system", "kind": "negotiation", "task": "kit_shipped",
+                            "text": text, "at": ro._iso(a.created_at)})
+                continue
+            if a.task_type in CHAT_TASKS or a.task_type in TXN_TASKS:
+                continue
+            inbound = ro._sval(a.direction) == "inbound"
+            text = inner.get("summary") or inner.get("message") or inner.get("notes") or ""
+            out.append({"id": f"a2a:{a.id}", "from": "bank" if inbound else "authority", "agent": True,
+                        "by": f"{h.partner_name} agent" if inbound else "Atom", "kind": "a2a", "task": a.task_type,
+                        "text": text if isinstance(text, str) else "", "at": ro._iso(a.created_at),
+                        "latencyMs": a.latency_ms, "status": a.status, "payload": _short_payload(inner)})
+        out.sort(key=lambda m: m["at"] or "")
+        return out
+
+    def channels(self) -> list[str]:
+        kinds = set(self.kind_of.values())
+        ch = []
+        if "general" in kinds or any(a.task_type == "change_communication" for a in self.a2a):
+            ch.append("negotiation")
+        if "blocker" in kinds or self.blockers:
+            ch.append("blocker")
+        if "cert" in kinds or self.h.status in CERT_CHANNEL_FROM:
+            ch.append("certification")
+        return ch or ["negotiation"]
+
+    def conversation(self) -> dict:
+        h = self.h
+        return {"id": f"{h.cr_id}:{h.partner_id}", "crId": h.cr_id, "bankId": h.partner_id, "bank": h.partner_name,
+                "orgId": h.org_id, "crTitle": h.cr_title, "status": h.status, "cflowId": None,
+                "channels": self.channels(), "messages": self.messages()}
+
+
+def users(db: Session) -> dict[str, str]:
+    return {u.id: (u.full_name or u.username) for u in db.scalars(select(User))}
+
+
+def pair(db: Session, cr_id: str, partner_id: str) -> Pair | None:
+    found = heads(db, [cr_id], partner_id)
+    cr = db.get(ChangeRequest, cr_id)
+    if not found or cr is None:
+        return None
+    return Pair(db, found[0], ro.Negotiation(db, cr), users(db))
+
+
+def said(msgs: list[dict]) -> list[dict]:
+    """What people said, in order: no agent traffic, system lines or unsent AI drafts."""
+    return [m for m in msgs if m["from"] != "system" and not m.get("agent") and not m.get("draft")]
+
+
+def has_open(msgs: list[dict]) -> bool:
+    return any((m.get("question") or {}).get("open") or (m.get("card") or {}).get("open") for m in msgs)
+
+
+def waiting(msgs: list[dict]) -> bool:
+    if has_open(msgs):
+        return True
+    # "Mark as handled" ends the wait the partner's last line started, until the partner writes again.
+    people = [m for m in msgs if m.get("handled") or (m["from"] != "system" and not m.get("agent") and not m.get("draft"))]
+    return bool(people) and people[-1]["from"] == "bank"
+
+
+def _open_by(msgs: list[dict]) -> dict:
+    """Open items by what settles them: requests/blockers are decided in Negotiation, questions answered by Reply."""
+    out = {"request": 0, "blocker": 0, "question": 0}
+    for m in msgs:
+        if (m.get("question") or {}).get("open"):
+            out["question"] += 1
+        elif (m.get("card") or {}).get("open"):
+            out[m["card"]["type"]] += 1
+    return out
+
+
+def _desc(s: str | None):
+    return tuple(-ord(c) for c in (s or ""))
+
+
+SORTS = {
+    "waiting": lambda r: (not r["waiting"], _desc(r["at"])),
+    "newest": lambda r: _desc(r["at"]),
+    "oldest": lambda r: r["at"] or "",
+    "bank": lambda r: (r["bank"].lower(), r["crTitle"].lower()),
+}
+
+
+def _partner_type(types: list) -> str:
+    return (types or ["participant"])[0] if isinstance(types, list) else str(types)
+
+
+def list_conversations(db: Session, change_ids: list[str], f: dict) -> dict:
+    """The inbox over the given changes (the caller's visible ones)."""
+    names = users(db)
+    negotiations = {cr.id: ro.Negotiation(db, cr)
+                    for cr in db.scalars(select(ChangeRequest).where(ChangeRequest.id.in_(change_ids)))}
+    q = (f.get("q") or "").lower().strip()
+    rows = []
+    for h in heads(db, list(negotiations)):
+        msgs = Pair(db, h, negotiations[h.cr_id], names).messages()
+        people = said(msgs)
+        last = (people or [m for m in msgs if m["from"] != "system" and not m.get("draft")] or msgs or [None])[-1]
+        if last is None:
+            continue
+        kind = f.get("kind")
+        match = ((not f.get("cr") or h.cr_id == f["cr"])
+                 and (not f.get("ptype") or _partner_type(h.partner_types) == f["ptype"])
+                 and (not q or q in h.partner_name.lower() or q in h.org_id.lower() or q in h.cr_title.lower())
+                 and (any(m.get("agent") for m in msgs) if kind == "a2a" else not kind or any(m["kind"] == kind for m in msgs)))
+        bank_msgs = [m for m in msgs if m["from"] == "bank" and not m.get("agent")]
+        rows.append({
+            "id": f"{h.cr_id}:{h.partner_id}", "crId": h.cr_id, "bankId": h.partner_id, "bank": h.partner_name,
+            "orgId": h.org_id, "crTitle": h.cr_title,
+            "last": {"text": last.get("task") if last.get("agent") else last["text"], "from": last["from"],
+                     "kind": last["kind"], "agent": bool(last.get("agent")), "by": last.get("by")},
+            "at": last["at"], "waiting": waiting(msgs),
+            "open": sum(_open_by(msgs).values()), "openBy": _open_by(msgs),
+            "lastBankAt": bank_msgs[-1]["at"] if bank_msgs else None, "unread": False, "match": match,
+        })
+    shown = [r for r in rows if r["match"] and (not f.get("waiting") or r["waiting"])]
+    shown.sort(key=SORTS.get(f.get("sort") or "waiting", SORTS["waiting"]))
+    page, size = max(1, int(f.get("page") or 1)), int(f.get("pageSize") or 25)
+    return {"items": shown[(page - 1) * size: page * size], "total": len(shown), "all": len(rows),
+            "waiting": sum(r["waiting"] for r in rows), "page": page, "pageSize": size}
+
+
+# ── Sending: the single write path for authority → partner chat ───────────
+
+class Refused(Exception):
+    pass
+
+
+def reply_plan(p: Pair, channel: str, reply_to: str | None) -> dict:
+    """What a chat message becomes: {kind, correlation_id?, blocker_id?, note?}.
+
+    A reply to a partner question answers that one message (`send_to_bank` with its correlation id).
+    Anything else on the negotiation / certification channels is a note: delivered, settles nothing.
+    Blocker messages go through the negotiation respond endpoint."""
+    msgs = {m["id"]: m for m in p.messages()}
+    target = msgs.get(reply_to) if reply_to else None
+    if reply_to and target is None:
+        raise Refused("The message you replied to is no longer in this conversation")
+    if target and target.get("question"):
+        _, ch, corr = reply_to.split(":", 2)
+        return {"kind": ch, "correlation_id": corr}
+    card = (target or {}).get("card") or {}
+    if card.get("type") == "request":
+        raise Refused("Decide requests in Negotiation — a reply here would settle them")
+    if card.get("type") == "blocker":
+        return {"kind": "blocker", "blocker_id": card["key"].split(":", 2)[2]}
+    if (target or {}).get("kind") == "blocker" or channel == "blocker":
+        return {"kind": "blocker"}
+    return {"kind": THREAD_KIND.get(channel, "general"), "note": True}
+
+
+async def send_to_bank(db: Session, cr_id: str, partner_id: str, kind: str, text: str, user,
+                       correlation_id: str | None = None) -> None:
+    """Authority → partner chat on the negotiation / certification channel, as a clarification_response.
+
+    With `correlation_id` it answers that ONE partner message: its query row is completed and the
+    counter-proposal minted for it (`cert_console_rollout.is_chat_shadow`) is settled. Without, it is a
+    note (message_kind=NOTE) that answers nothing. Unlike phase_c.approve_and_respond it never sweeps
+    the channel's other pending queries or open counter-proposals."""
+    from app.services.partner_dispatch import notify_partner
+
+    thread = get_or_create_thread(db, cr_id, partner_id, kind)
+    db.add(NegotiationMessage(thread_id=thread.id, role=NegotiationRole.PO_APPROVED, content=text,
+                              approved_by=user.id, correlation_id=correlation_id))
+    now = datetime.now(timezone.utc)
+    if correlation_id:
+        for q in db.scalars(select(A2AMessage).where(
+                A2AMessage.change_request_id == cr_id, A2AMessage.partner_id == partner_id,
+                A2AMessage.direction == A2ADirection.INBOUND, A2AMessage.task_type.in_(["query", "cert_query"]),
+                A2AMessage.status.in_(["submitted", "working"]))):
+            if correlation_id in (ro._inner(q.payload).get("correlation_id"), q.id):
+                q.status = "completed"
+        for cp in db.scalars(select(CounterProposal).where(
+                CounterProposal.change_request_id == cr_id, CounterProposal.partner_id == partner_id,
+                CounterProposal.status == CounterProposalStatus.OPEN)):
+            payload = cp.payload if isinstance(cp.payload, dict) else {}
+            if ro.is_chat_shadow(cp) and correlation_id in (payload.get("query_id"), payload.get("correlation_id")):
+                cp.status, cp.resolved_at, cp.resolved_by, cp.resolution_text = (
+                    CounterProposalStatus.ACCEPTED, now, user.id, text)
+    partner = db.get(PartnerAgent, partner_id)
+    if partner:
+        payload = {"change_id": cr_id, "channel": kind, "response": text, "responded_at": now.isoformat(),
+                   "generation_mode": "human_authored",
+                   "approver": {"role": getattr(user.role, "value", str(user.role)),
+                                "name": user.full_name or user.username, "email": user.email,
+                                "approved_at": now.isoformat()}}
+        if correlation_id:
+            payload.update(query_id=correlation_id, correlation_id=correlation_id,
+                           references=[{"type": "query", "id": correlation_id, "relation": "answers"}])
+        else:
+            payload["message_kind"] = "NOTE"
+        await notify_partner(partner.id, A2ATaskType.CLARIFICATION_RESPONSE.value, payload, change_id=cr_id,
+                             label=partner.name, correlation_id=correlation_id, context="console message")
+    db.commit()
+
+
+def mark_handled(db: Session, cr_id: str, partner_id: str, user) -> int:
+    """Close the wait on a conversation without writing to the partner.
+
+    A marker row (PO_APPROVED, event_kind='handled', nothing sent) in every thread the partner
+    spoke last in, so each "partner spoke last" rule reads it as answered until the partner writes again."""
+    n = 0
+    for t in db.scalars(select(NegotiationThread).where(
+            NegotiationThread.change_request_id == cr_id, NegotiationThread.partner_id == partner_id)).all():
+        last = db.scalars(select(NegotiationMessage).where(
+            NegotiationMessage.thread_id == t.id, NegotiationMessage.role != NegotiationRole.AI_DRAFT)
+            .order_by(NegotiationMessage.seq.desc(), NegotiationMessage.created_at.desc())).first()
+        if last is not None and ro._sval(last.role) == NegotiationRole.PARTNER.value:
+            db.add(NegotiationMessage(thread_id=t.id, role=NegotiationRole.PO_APPROVED,
+                                      content="Marked as handled — nothing was sent to the partner.",
+                                      approved_by=user.id, event_kind=HANDLED))
+            n += 1
+    db.commit()
+    return n

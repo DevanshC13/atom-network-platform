@@ -1,0 +1,151 @@
+# Copyright 2026 The ATOM Authors
+# SPDX-License-Identifier: MIT
+
+"""Grounded reply suggestions for one partner message in a console conversation.
+
+Retrieval is scoped to the conversation's change and partner (app/rag/scope.py):
+the shared knowledge base, this change's documents, and what was said with this
+partner before. No other partner's conversation can reach the prompt.
+
+The model must cite the numbered passages each suggestion rests on. Citations
+are checked against what was actually retrieved: an unknown number is dropped,
+and a suggestion left with no citation is discarded. When nothing is retrieved,
+or nothing survives the check, the answer is "not found" so the person writes
+the reply themselves.
+"""
+from __future__ import annotations
+
+import logging
+
+import anthropic
+import httpx
+import openai
+from sqlalchemy import func, select
+from sqlalchemy.orm import Session
+
+from app.agents._prompt_safety import ANTI_INJECTION_CLAUSE, wrap_untrusted
+from app.core.error_taxonomy import classify_exception
+from app.core.llm import call_llm_structured
+from app.core.prompts import load_prompt
+from app.core.resilience import LlmBulkheadFullError, LlmCircuitOpenError
+from app.models.document_chunk import DocumentChunk
+from app.models.knowledge_document import DocumentStatus, KnowledgeDocument
+
+logger = logging.getLogger(__name__)
+
+# What a model call fails with when the model cannot answer: provider API errors,
+# transport errors, the circuit breaker, and the SDK's TypeError for a missing key.
+_MODEL_FAILURES = (anthropic.APIError, openai.APIError, httpx.HTTPError,
+                   LlmCircuitOpenError, LlmBulkheadFullError, TypeError)
+
+
+class SuggestionsUnavailable(Exception):
+    """The model could not be asked; the message says so in words a person can act on."""
+
+TOP_K = 8
+MAX_SUGGESTIONS = 3
+EXCERPT_CHARS = 320
+CONTEXT_LINES = 6
+
+_SCHEMA = {
+    "type": "object",
+    "properties": {
+        "not_found": {"type": "boolean"},
+        "suggestions": {"type": "array", "maxItems": MAX_SUGGESTIONS, "items": {
+            "type": "object",
+            "properties": {"text": {"type": "string"},
+                           "sources": {"type": "array", "items": {"type": "integer"}}},
+            "required": ["text", "sources"]}},
+    },
+    "required": ["not_found", "suggestions"],
+}
+
+
+def _describe(db: Session, rows: list[dict], cr_id: str, partner_id: str) -> list[dict]:
+    """Label, place and excerpt for each retrieved chunk, from its document and scope."""
+    ids = [r["id"] for r in rows]
+    meta = {c.id: (c, d) for c, d in db.execute(
+        select(DocumentChunk, KnowledgeDocument)
+        .outerjoin(KnowledgeDocument, KnowledgeDocument.id == DocumentChunk.document_id)
+        .where(DocumentChunk.id.in_(ids)))}
+    out = []
+    for r in rows:
+        chunk, doc = meta.get(r["id"], (None, None))
+        text = r.get("content") or ""
+        if chunk is not None and chunk.partner_id == partner_id:
+            sent = (chunk.metadata_ or {}).get("sent_at", "")[:10]
+            label, where = f"Earlier message{' · ' + sent if sent else ''}", "This conversation"
+            text = text.split("\n", 1)[1] if text.startswith("[") and "\n" in text else text
+        else:
+            label = (doc.title if doc is not None and doc.title else r["source_file"].rsplit("/", 1)[-1])
+            where = "This change" if chunk is not None and chunk.change_request_id == cr_id else "Knowledge base"
+        text = " ".join(text.split())
+        out.append({"id": r["source_file"], "label": label, "where": where,
+                    "excerpt": text if len(text) <= EXCERPT_CHARS else text[:EXCERPT_CHARS].rstrip() + "…"})
+    return out
+
+
+def searched(db: Session, cr_id: str, partner_name: str) -> str:
+    """What every search covers, so "not found" is a statement about these."""
+    active = KnowledgeDocument.status == DocumentStatus.ACTIVE
+    shared = db.scalar(select(func.count()).where(
+        active, KnowledgeDocument.partner_id.is_(None), KnowledgeDocument.change_request_id.is_(None))) or 0
+    change = db.scalar(select(func.count()).where(
+        active, KnowledgeDocument.partner_id.is_(None), KnowledgeDocument.change_request_id == cr_id)) or 0
+    return (f"this change’s documents ({change}), the earlier conversation with {partner_name}, "
+            f"and the shared knowledge base ({shared} document{'' if shared == 1 else 's'})")
+
+
+def _validate(raw: dict | None, n_sources: int) -> list[dict]:
+    if not isinstance(raw, dict) or raw.get("not_found"):
+        return []
+    out = []
+    for s in raw.get("suggestions") or []:
+        text = str((s or {}).get("text") or "").strip()
+        cited = []
+        for i in (s or {}).get("sources") or []:
+            if isinstance(i, int) and 1 <= i <= n_sources and i not in cited:
+                cited.append(i)
+        if text and cited:
+            out.append({"text": text, "cited": cited})
+    return out[:MAX_SUGGESTIONS]
+
+
+async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str, message: str,
+                  message_log_id: str | None, context: list[dict], variant: int = 0) -> dict:
+    """{notFound, searched, suggestions: [{text, sources: [{id, label, where, excerpt}]}]}."""
+    from app.rag.retrieval import retrieve
+    from app.rag.scope import RetrievalScope
+
+    covered = searched(db, cr_id, partner_name)
+    own = f"nm:{message_log_id}" if message_log_id else None
+    rows = [r for r in retrieve(message, db, top_k=TOP_K + 1, scope=RetrievalScope(cr_id, partner_id))
+            if r.get("source_file") != own][:TOP_K]
+    if not rows:
+        return {"notFound": True, "searched": covered, "suggestions": []}
+    sources = _describe(db, rows, cr_id, partner_id)
+
+    passages = "\n\n".join(
+        f"[{i}] {s['label']} ({s['where']})\n" + wrap_untrusted(r.get("content") or "", f"PASSAGE_{i}", max_chars=2500)
+        for i, (s, r) in enumerate(zip(sources, rows), start=1))
+    recent = "\n".join(f"{'Partner' if c['from'] == 'bank' else 'Authority'}: {c['text']}"
+                       for c in context[-CONTEXT_LINES:])
+    user = (f"Recent conversation:\n{wrap_untrusted(recent or '(none)', 'CONVERSATION', max_chars=4000)}\n\n"
+            f"Message to answer:\n{wrap_untrusted(message, 'PARTNER_MESSAGE', max_chars=4000)}\n\n"
+            f"Passages:\n{passages}")
+    if variant:
+        user += f"\n\nThis is request {variant + 1} for this message: phrase the suggestions differently from before."
+    try:
+        raw = await call_llm_structured(
+            load_prompt("agents/reply_suggester/system.md") + "\n\n" + ANTI_INJECTION_CLAUSE, user,
+            schema=_SCHEMA, agent_name="reply_suggester", tool_name="record_suggestions", max_tokens=2000)
+    except _MODEL_FAILURES as e:
+        logger.warning("reply_suggester: model call failed (%s): %s", classify_exception(e).value, type(e).__name__)
+        raise SuggestionsUnavailable("Reply suggestions are unavailable right now: "
+                                     "the language model could not be reached.") from e
+    kept = _validate(raw, len(sources))
+    if not kept:
+        return {"notFound": True, "searched": covered, "suggestions": []}
+    return {"notFound": False, "searched": covered, "suggestions": [
+        {"id": f"s{variant}:{i}", "text": k["text"], "sources": [sources[j - 1] for j in k["cited"]]}
+        for i, k in enumerate(kept)]}

@@ -21,7 +21,7 @@ import { ArrowDown, Bot, Check, CheckCheck, Copy, CornerUpLeft, RefreshCw, Send,
 import { listA2ALogs } from './previewApi'
 import { getConversation, sendMessage, retryMessage, suggestReplies, markSeen, markHandled, KIND_LABEL } from './conversationApi'
 import { useRole } from './role'
-import { Btn, PreviewData } from './ui'
+import { Btn } from './ui'
 import { ArrowLink } from './bits'
 import { C, fmtDate, SEG_TRACK, segBtn } from './theme'
 import { taskLabel, a2aSummary } from './glossary'
@@ -367,15 +367,15 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
 
       {view === 'a2a' ? null : !canOperate ? <div style={{ fontSize: 12, ...muted }}>Operators and product owners reply to banks.</div> : (
         <div style={{ display: 'grid', gap: 8, borderTop: '1px solid var(--border-subtle)', paddingTop: 10 }}>
-          {target && LIVE && sugg.data?.available === false && (
+          {target && sugg.isError && (
             <div style={{ display: 'flex', gap: 8, alignItems: 'center', flexWrap: 'wrap', fontSize: 11.5, ...muted }}>
               <Sparkles size={12} style={{ color: 'var(--accent)' }} />
               <span>Suggested replies</span>
-              <PreviewData />
-              <span>Not wired in live yet. {draftFor ? 'Use the AI draft above, or type your own reply.' : 'Type your own reply.'}</span>
+              <span>{sugg.error.message} {draftFor ? 'Use the AI draft above, or type your own reply.' : 'Type your own reply.'}</span>
+              <button onClick={() => sugg.refetch()} style={actBtn}><RefreshCw size={11} />Try again</button>
             </div>
           )}
-          {target && sugg.data?.available !== false && !(LIVE && !sugg.data) && (
+          {target && !sugg.isError && (
             <div style={{ display: 'grid', gap: 6 }}>
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11.5, ...muted }}>
                 <Sparkles size={12} style={{ color: 'var(--accent)' }} />

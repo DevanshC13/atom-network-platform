@@ -57,6 +57,7 @@ _AGENT_PURPOSE: dict[str, Purpose] = {
     "xsd":              Purpose.REASONING,
     "product_kit":      Purpose.REASONING,
     "negotiation":      Purpose.REASONING,
+    "reply_suggester":  Purpose.REASONING,
     "version_change_summary": Purpose.REASONING,
     "escalation_advisor": Purpose.REASONING,
     "revision_planner": Purpose.REASONING,
