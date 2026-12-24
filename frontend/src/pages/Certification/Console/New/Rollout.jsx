@@ -6,9 +6,9 @@
  * Owns a change from "not shipped" through negotiation and implementation
  * (partners Assigned … Tested). From Ready for cert on, the Explorer owns them.
  */
-import { useEffect, useState } from 'react'
+import { useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
-import { Link, useLocation, useNavigate, useParams } from 'react-router-dom'
+import { Link, useNavigate, useParams } from 'react-router-dom'
 import { ArrowLeft, ArrowRight, UserPlus } from 'lucide-react'
 import { listRollouts, getRollout, listRolloutPartners, closeRound, continueRound, removePartner, PARTNER_TYPE } from '../common/rolloutApi'
 import { useUrlState, useDebounced } from '../common/useUrlState'
@@ -16,7 +16,7 @@ import { PagedTable } from '../common/PagedTable'
 import { Btn, Empty, Modal, Pill, Tabs } from '../common/ui'
 import { StatusDot, ArrowLink } from '../common/bits'
 import { C, fmtDay } from '../common/theme'
-import { EXPLORE, ROLLOUT, rolloutPath, communicatePath, addPartnersPath, messagesPath, needPath } from './paths'
+import { EXPLORE, ROLLOUT, rolloutPath, communicatePath, addPartnersPath, messagesPath, waitingMessagesPath } from './paths'
 import { Segmented, SearchBox, MoreMenu, LinkBtn, RolloutLoadError } from './rolloutBits'
 import { NegotiationTab, KitTab } from './RolloutTabs'
 
@@ -83,7 +83,7 @@ export function RolloutIndex() {
         </select>
       </div>
       <PagedTable data={list.data} loading={list.isLoading} onPage={(page) => set({ ...keep, page })} rowKey="crId"
-        onRowClick={(r) => nav(r.need ? needPath(r) : rolloutPath(r.crId))}
+        onRowClick={(r) => nav(rolloutPath(r.crId))}
         emptyTitle="No change matches"
         columns={[
           { key: 'title', label: 'Change', render: r => r.need ? <b title={`Waiting on you: ${r.need.text}`}>{r.title}</b> : <span style={muted}>{r.title}</span> },
@@ -107,11 +107,6 @@ export function RolloutChange() {
   const refresh = () => qc.invalidateQueries({ queryKey: ['ro'] })
   const close = useMutation({ mutationFn: () => closeRound(crId), onSuccess: () => { setConfirm(false); refresh() } })
   const cont = useMutation({ mutationFn: () => continueRound(crId), onSuccess: refresh })
-  // A change arriving in Phase C for the first time goes straight to Communicate.
-  // Leaving Communicate without sending sets `stay`, so Cancel does not bounce back.
-  const stay = useLocation().state?.stay
-  const firstTime = ro.data?.stage === 'not_shipped' && !stay
-  useEffect(() => { if (firstTime) nav(communicatePath(crId), { replace: true }) }, [firstTime, crId, nav])
 
   if (ro.error) return <RolloutLoadError error={ro.error}><Link to={ROLLOUT}>Back to Partner rollout</Link></RolloutLoadError>
   if (!ro.data) return <span className="skeleton" style={{ width: '40%', height: 16 }} />
@@ -121,7 +116,7 @@ export function RolloutChange() {
   if (r.stage === 'not_shipped') action = <Btn variant="primary" onClick={() => nav(communicatePath(crId))}>Communicate change</Btn>
   else if (r.stage === 'round_open') action = (
     <span style={{ display: 'inline-flex', gap: 12, alignItems: 'center' }}>
-      {confirm && r.requests > 0 && <span style={{ fontSize: 12, ...muted }}>{plural(r.requests, 'request')} undecided — you can still decide them after closing; “No changes, continue” declines any left open</span>}
+      {confirm && r.requests > 0 && <span style={{ fontSize: 12, ...muted }}>{plural(r.requests, 'request')} undecided — you can still decide them after closing; “No changes, continue” declines counters sent through the partner's counter form, and leaves chat requests open</span>}
       <Btn variant={r.requests > 0 ? 'default' : 'primary'} disabled={close.isPending} onClick={() => (confirm ? close.mutate() : setConfirm(true))} onBlur={() => setConfirm(false)}>{confirm ? 'Click again to close the feedback window' : 'Close feedback window'}</Btn>
     </span>
   )
@@ -144,7 +139,7 @@ export function RolloutChange() {
           <div style={{ fontSize: 12, marginTop: 4, display: 'flex', gap: 6, flexWrap: 'wrap', alignItems: 'center', ...muted }}>
             <span>{stageText(r)}</span>
             {r.partners > 0 && <><span>·</span><span title="Active = on this change, not counting partners that withdrew. Preparing = Assigned … Tested. Past bank testing = Ready for cert onwards (certifying, certified, live).">{n(r.partners)} active · {n(r.inRollout)} preparing · {n(r.inCertification)} past bank testing</span></>}
-            {r.questions > 0 && <><span>·</span><LinkBtn onClick={() => set({ tab: 'negotiation', view: '' })}>{plural(r.questions, 'bank message')} to answer</LinkBtn></>}
+            {r.questions > 0 && <><span>·</span><LinkBtn onClick={() => nav(waitingMessagesPath(crId))}>{plural(r.questions, 'bank message')} to answer</LinkBtn></>}
             {r.blocked > 0 && <><span>·</span><LinkBtn style={{ color: C.red }} onClick={() => set({ tab: 'partners', status: 'blocked' })}>{r.blocked} partner{r.blocked === 1 ? '' : 's'} blocked</LinkBtn></>}
             {r.evalPassed === false && <><span>·</span><Pill color={C.amber} title="The Product Kit → Phase C quality check has not passed">Quality check not passed</Pill></>}
           </div>

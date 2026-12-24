@@ -32,8 +32,8 @@ export const communicatePath = (crId, version) => `${ROLLOUT}/${crId}/communicat
 /** Communicate straight at step 2 (Who), the current kit version: adding partners after the first send. */
 export const addPartnersPath = (crId) => `${ROLLOUT}/${crId}/communicate?add=1`
 export const negotiationPath = (crId) => `${ROLLOUT}/${crId}?tab=negotiation`
-/** Where a rollout's "waiting on you" is acted on: blockers, requests and questions in the change's conversations; the rest on the change. */
-export const needPath = (r) => (['blocked', 'decide', 'questions'].includes(r.need?.kind) ? `${BASE}/messages?mcr=${r.crId}&mw=1` : rolloutPath(r.crId))
+/** The change's conversations waiting for an answer or a decision. */
+export const waitingMessagesPath = (crId) => `${BASE}/messages?mcr=${crId}&mw=1`
 export const messagesPath = (crId, bankId) => `${BASE}/messages?c=${crId}:${bankId}`
 
 /**
