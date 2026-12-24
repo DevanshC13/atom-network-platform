@@ -3,14 +3,14 @@
 
 import { useState, useEffect } from 'react'
 import { t } from '../../strings'
-import { NavLink } from 'react-router-dom'
+import { NavLink, useLocation } from 'react-router-dom'
 import { useQuery } from '@tanstack/react-query'
 import {
   LayoutDashboard, FilePlus, CheckSquare, Users, LogOut,
   Sun, Moon, BookOpen, ScrollText, PanelLeftClose, PanelLeftOpen, Code2, Settings, FileText,
   Award, MessageSquare, BadgeCheck, BarChart3, Building2, Network, KeyRound, ShieldAlert,
   ListChecks, Activity, GitCompare, Send, Braces, Package, Server,
-  FolderTree, MessagesSquare, History, Sparkles,
+  FolderTree, MessagesSquare, History, Sparkles, ChevronRight,
 } from 'lucide-react'
 import { useAuth } from '../../hooks/useAuth'
 import { useTheme } from '../../context/useTheme'
@@ -110,6 +110,61 @@ function NavItem({ to, icon: Icon, label, collapsed, badge, end }) {
         </>
       )}
     </NavLink>
+  )
+}
+
+/**
+ * A section that opens and closes like a tree folder. It starts open while one of its pages is
+ * the current page; once toggled, the choice is kept per browser. A closed group still shows that
+ * it holds the current page, and the sum of its badges.
+ */
+function NavGroup({ id, icon: Icon, label, items, collapsed, badges = {} }) {
+  const { pathname } = useLocation()
+  const key = `sidebar_group_${id}`
+  const [choice, setChoice] = useState(() => localStorage.getItem(key))
+  const inside = items.some(i => (i.end ? pathname === i.to : pathname === i.to || pathname.startsWith(`${i.to}/`)))
+  const open = choice ? choice === 'open' : inside
+  const toggle = () => { const next = open ? 'closed' : 'open'; localStorage.setItem(key, next); setChoice(next) }
+  const badge = open ? 0 : items.reduce((n, i) => n + (badges[i.to] || 0), 0)
+  const marked = inside && !open
+  return (
+    <div>
+      <button
+        onClick={toggle}
+        aria-expanded={open}
+        title={collapsed ? `${label} — ${open ? 'hide' : 'show'} pages` : undefined}
+        style={{
+          display: 'flex', alignItems: 'center', gap: '6px', width: '100%',
+          justifyContent: collapsed ? 'center' : 'flex-start',
+          padding: collapsed ? '9px 0' : '10px 12px 6px', marginTop: collapsed ? 6 : 8,
+          border: 'none', borderRadius: '6px', cursor: 'pointer',
+          background: marked ? 'var(--sidebar-active)' : 'transparent',
+          color: marked ? 'var(--text-primary)' : 'var(--text-muted)',
+          fontSize: '10px', letterSpacing: '0.08em', textTransform: 'uppercase', fontWeight: marked ? 600 : 400,
+          position: 'relative',
+        }}
+        onMouseEnter={e => { e.currentTarget.style.color = 'var(--text-primary)' }}
+        onMouseLeave={e => { e.currentTarget.style.color = marked ? 'var(--text-primary)' : 'var(--text-muted)' }}
+      >
+        {collapsed ? <Icon size={15} /> : (
+          <>
+            <ChevronRight size={11} style={{ transform: open ? 'rotate(90deg)' : 'none', transition: 'transform 0.15s', flexShrink: 0 }} />
+            <Icon size={10} />
+            <span style={{ flex: 1, textAlign: 'left' }}>{label}</span>
+          </>
+        )}
+        {badge > 0 && (
+          <span style={{ ...(collapsed ? { position: 'absolute', top: 3, right: 6 } : {}), fontSize: 9, fontWeight: 800, minWidth: 15, height: 15, borderRadius: 8, background: '#f85149', color: 'white', display: 'flex', alignItems: 'center', justifyContent: 'center', padding: '0 3px', letterSpacing: 0 }}>
+            {badge > 9 ? '9+' : badge}
+          </span>
+        )}
+      </button>
+      {open && (
+        <div style={collapsed ? undefined : { marginLeft: 12, paddingLeft: 4, borderLeft: '1px solid var(--border-subtle)' }}>
+          {items.map(item => <NavItem key={item.to} {...item} collapsed={collapsed} badge={badges[item.to] || 0} />)}
+        </div>
+      )}
+    </div>
   )
 }
 
@@ -243,29 +298,9 @@ export default function Sidebar() {
           <NavItem to="/escalations" icon={ShieldAlert} label="Escalations" collapsed={collapsed} />
         )}
 
-        {/* Certification - new (certification console) */}
-        {!collapsed && (
-          <div style={{ padding: '16px 12px 6px', fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <Sparkles size={10} /> Certification - new
-          </div>
-        )}
-        {collapsed && <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '10px 4px' }} />}
-        {certificationNewItems.map((item) => (
-          <NavItem key={item.to} {...item} collapsed={collapsed} />
-        ))}
-
-        {/* Certification section */}
-        {!collapsed && (
-          <div style={{ padding: '16px 12px 6px', fontSize: '10px', color: 'var(--text-muted)', letterSpacing: '0.08em', textTransform: 'uppercase', display: 'flex', alignItems: 'center', gap: '6px' }}>
-            <Award size={10} /> Certification (classic)
-          </div>
-        )}
-        {collapsed && <div style={{ height: '1px', background: 'var(--border-subtle)', margin: '10px 4px' }} />}
-        {certificationItems.map((item) => (
-          <NavItem key={item.to} {...item} collapsed={collapsed}
-            badge={item.to === '/certification/agent-messaging' ? messagingUnread : 0}
-          />
-        ))}
+        <NavGroup id="cert_new" icon={Sparkles} label="Certification - new" items={certificationNewItems} collapsed={collapsed} />
+        <NavGroup id="cert_classic" icon={Award} label="Certification (classic)" items={certificationItems} collapsed={collapsed}
+          badges={{ '/certification/agent-messaging': messagingUnread }} />
 
         {user?.role === 'admin' && (
           <>
