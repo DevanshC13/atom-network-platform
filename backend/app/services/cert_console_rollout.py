@@ -166,10 +166,12 @@ class Negotiation:
         return cp.status == CounterProposalStatus.OPEN and cp.originator != ORIGINATOR_AUTHORITY
 
     def open_items(self) -> list[dict]:
-        if self.stage() == "not_shipped":
+        stage = self.stage()
+        if stage == "not_shipped":
             return []
         groups: dict[str, list[CounterProposal]] = defaultdict(list)
-        for cp in self.cps:
+        # After the freeze nothing changes the kit: requests are no longer decided, questions are still answered.
+        for cp in ([] if stage == "frozen" else self.cps):
             if not self._open_cp(cp):
                 continue
             cl = self.cluster_of.get(cp.id)
@@ -207,11 +209,7 @@ class Negotiation:
 
         Chat asks count once decided; a chat line that was only answered (``answered``) is not a decision."""
         names = {u.id: (u.full_name or u.username) for u in self.db.scalars(select(User))}
-        # A chat copy is decided only when a decision was recorded on it. Before answering had its own
-        # status, a plain reply marked the copy accepted; those rows have no resolution entry.
-        shadows = [cp.id for cp in self.all_cps if is_chat_shadow(cp)]
-        resolved = set(self.db.scalars(select(NegotiationMessage.counter_proposal_id).where(
-            NegotiationMessage.event_kind == "resolution", NegotiationMessage.counter_proposal_id.in_(shadows))))             if shadows else set()
+        resolved = self.decided_chat_copies()
         # The partner's answer to each counter-offer, by the ask it answered.
         answer = {(cp.payload or {}).get("in_response_to"): _PARTNER_ANSWER.get(_sval(cp.status))
                   for cp in self.all_cps if cp.originator == ORIGINATOR_AUTHORITY and isinstance(cp.payload, dict)}
@@ -239,6 +237,15 @@ class Negotiation:
             })
         out.sort(key=lambda d: d["at"] or "", reverse=True)
         return out
+
+    def decided_chat_copies(self) -> set[str]:
+        """Chat copies a decision was recorded on. Before answering had its own status, a plain
+        reply marked the copy accepted; those rows have no resolution entry and are not decisions."""
+        if not hasattr(self, "_decided_chat"):
+            shadows = [cp.id for cp in self.all_cps if is_chat_shadow(cp)]
+            self._decided_chat = set(self.db.scalars(select(NegotiationMessage.counter_proposal_id).where(
+                NegotiationMessage.event_kind == "resolution", NegotiationMessage.counter_proposal_id.in_(shadows))))                 if shadows else set()
+        return self._decided_chat
 
     def waiting_on_partners(self) -> list[dict]:
         """The authority's counter-offers a partner has not answered yet, soonest deadline first."""

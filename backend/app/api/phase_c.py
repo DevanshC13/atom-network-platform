@@ -1540,21 +1540,11 @@ async def counter_back_proposal(
     except Exception:  # noqa: BLE001
         logger.exception("Dual-write NM failed for counter-back; CP rows still persisted")
 
-    # Open a fresh round for the partner to respond to the Authority's counter.
-    # Round number tracks the new the Authority counter's negotiation_round so the
-    # Hub's per-partner round panel advances past round 1.
-    #
-    # NOTE: this is intra-round message plumbing (a PM counter is a reply
-    # inside the existing 24h window), NOT a real round transition. We do
-    # NOT send round_opened here — that notice is reserved for genuine
-    # window transitions (kit delivered, PM force-close, silent advance,
-    # new version ship). Partner learns of PM's counter via the counter
-    # message itself.
-    try:
-        from app.services.negotiation_extended import create_round_state
-        create_round_state(change_id, partner_id, round_number=cp.negotiation_round + 1, db=db)
-    except Exception:
-        logger.exception("Failed to create round state on counter-back change=%s partner=%s", change_id, partner_id)
+    # No round state here. The counter is a reply inside the partner's current
+    # window: a round numbered past the current one made "no changes, continue"
+    # read the round cap as reached (freezing every partner) and stole the round
+    # the next kit version opens. The counter waits until it is answered, its
+    # valid_until passes, or the round's own deadline applies silent acceptance.
 
     db.commit()
 

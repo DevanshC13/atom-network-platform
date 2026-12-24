@@ -772,9 +772,11 @@ async def advance_round(change_id: str, db: DbDep, current_user: CurrentUser):
         advance_round_no_change,
         notify_partners_frozen,
         send_round_events,
+        structured_partner_asks,
     )
     pre = db.query(ChangeRequest).filter(ChangeRequest.id == change_id).first()
     was_frozen = bool(pre and getattr(pre, "negotiation_frozen_at", None))
+    not_adopted = [] if was_frozen else structured_partner_asks(change_id, db)
     try:
         cr, round_events = advance_round_no_change(
             change_id, db, actor_user_id=getattr(current_user, "id", None),
@@ -787,6 +789,16 @@ async def advance_round(change_id: str, db: DbDep, current_user: CurrentUser):
     # → round opened" in that order and the follow-up (freeze or hold-clear)
     # arrives against a partner that already knows the round has moved.
     await send_round_events(round_events, db)
+    # Each partner learns its counter was not adopted, instead of it closing silently.
+    from app.api.phase_c import _send_counter_decision
+    from app.models.phase_c import CounterProposalStatus
+    for cp in not_adopted:
+        db.refresh(cp)
+        if cp.status != CounterProposalStatus.REJECTED:
+            continue
+        partner = db.get(PartnerAgent, cp.partner_id)
+        if partner:
+            await _send_counter_decision(partner, change_id, cp, "REJECT", cp.resolution_text, db)
     if getattr(cr, "negotiation_frozen_at", None) and not was_frozen:
         await notify_partners_frozen(change_id, db)
     else:

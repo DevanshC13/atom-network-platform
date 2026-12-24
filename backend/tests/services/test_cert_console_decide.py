@@ -134,7 +134,7 @@ def test_reject_and_counter_each_send_one_message_with_the_query_id(db, sent):
     assert _cp(db, "shadow-c2").status.value == "countered_back"
 
 
-def test_repeats_in_the_same_round_are_settled_together_with_one_send(db, sent):
+def test_repeats_in_the_same_round_are_settled_together_and_each_is_told(db, sent):
     _question(db, P1, "c1", "Relax the callback to 5 minutes!")
     _question(db, P1, "c2", "relax the callback to 5 minutes", at=3)
     _question(db, P1, "c3", "Relax the callback to 5 minutes", at=4, rnd=2)   # a later round is its own ask
@@ -143,7 +143,9 @@ def test_repeats_in_the_same_round_are_settled_together_with_one_send(db, sent):
     assert qs["q:general:c2"]["repeatOf"] == "q:general:c1" and not qs["q:general:c2"]["decidable"]
     assert qs["q:general:c3"]["decidable"] and qs["q:general:c3"]["repeatOf"] is None
     r = _decide(db, "q:general:c1", "reject", "No")
-    assert r["settled"] == 2 and len(sent) == 1
+    assert r["settled"] == 2
+    # one decision per question, each tied to its own query, so neither stays pending on the partner
+    assert [(m.payload.get("decision"), m.payload["query_id"]) for m in sent] == [("REJECT", "c1"), ("REJECT", "c2")]
     assert _cp(db, "shadow-c2").status.value == "rejected"
     assert _cp(db, "shadow-c3").status.value == "open"
     open_q = {x["id"]: x["question"]["open"] for x in _pair(db).messages() if x.get("question")}
@@ -269,5 +271,81 @@ def test_conversation_list_shows_offers_waiting_on_the_partner(db, sent):
     _decide(db, "q:general:c2", "counter", "One week", pid=P2)
     out = cv.list_conversations(db, [CID], {"awaitingPartner": True})
     assert [r["bankId"] for r in out["items"]] == [P2]
-    assert out["items"][0]["awaitingPartner"] == 1 and out["items"][0]["deadline"]
+    assert out["items"][0]["awaitingPartner"] == 1
     assert out["awaitingPartner"] == 1
+
+
+def test_a_counter_offer_opens_no_new_round(db, sent):
+    from app.models.phase_c import NegotiationRoundState
+    _question(db, P2, "c2", "Go live later")
+    _decide(db, "q:general:c2", "counter", "One week", pid=P2)
+    assert db.query(NegotiationRoundState).count() == 0
+
+
+def test_a_counter_offer_answers_its_question_once_in_the_timeline(db, sent):
+    _question(db, P1, "c1", "Go live later")
+    _decide(db, "q:general:c1", "counter", "One week")
+    mine = [x for x in _pair(db).messages() if x.get("mine")]
+    assert len(mine) == 1 and mine[0]["task"] == "counter_proposal"
+    assert mine[0]["replyTo"]
+
+
+def test_repeat_counter_offers_answer_each_repeat(db, sent):
+    _question(db, P1, "c1", "Go live later")
+    _question(db, P1, "c2", "go live later", at=3)
+    _decide(db, "q:general:c1", "counter", "One week")
+    assert [(m.payload.get("message_kind") or m.task, m.payload.get("query_id")) for m in sent][1] ==         ("clarification_response", "c2")
+
+
+def test_nothing_is_decided_after_the_freeze(db, sent):
+    import pytest
+    from app.models.change_request import ChangeRequest
+    from app.services.cert_console_decide import Refused
+    _question(db, P1, "c1", "Go live later")
+    db.get(ChangeRequest, CID).negotiation_frozen_at = datetime.now(timezone.utc)
+    db.commit()
+    q = next(x for x in _pair(db).messages() if x["id"] == "q:general:c1")
+    assert q["question"]["decidable"] is False
+    with pytest.raises(Refused):
+        _decide(db, "q:general:c1", "accept", "Yes")
+    assert sent == []
+
+
+def test_the_next_kit_is_planned_from_each_partners_decisions(db, sent):
+    from app.services.negotiation_extended import collect_round_outcomes
+    _question(db, P1, "c1", "Go live later")
+    _question(db, P2, "c2", "Drop the signature check")
+    _decide(db, "q:general:c1", "accept", "Two weeks later is fine")
+    _decide(db, "q:general:c2", "reject", "The signature check is mandatory", pid=P2)
+    out = {o["topic"]: o for o in collect_round_outcomes(CID, db)}
+    assert len(out) == 2
+    rationales = sorted(o["rationale"] for o in out.values())
+    assert rationales == ["Birch Partner: not accepted — The signature check is mandatory",
+                          "Olive Partner: accepted — Two weeks later is fine"]
+
+
+def test_a_declined_counter_offer_is_planned_as_not_adopted(db, sent):
+    from app.models.phase_c import CounterProposal
+    from app.services.negotiation_extended import collect_round_outcomes
+    _question(db, P1, "c1", "Go live later")
+    _decide(db, "q:general:c1", "counter", "One week")
+    db.query(CounterProposal).filter_by(originator="npci").one().status = "rejected"
+    db.commit()
+    [o] = collect_round_outcomes(CID, db)
+    assert o["decision"] == "reject"
+
+
+def test_continue_round_closes_only_structured_partner_counters(db, sent):
+    from app.models.phase_c import CounterProposal
+    from app.services.negotiation_extended import structured_partner_asks
+    _question(db, P1, "c1", "Go live later")                       # chat copy: stays open
+    _question(db, P2, "c2", "Ask", shadow=False)
+    db.add(CounterProposal(id="form-1", change_request_id=CID, partner_id=P2, assignment_id=f"a-{P2}",
+                           counter_proposal_id="cp-form-1", status="open", originator="partner",
+                           justification="Longer timeout", negotiation_round=1,
+                           payload={"counter_proposal_id": "cp-form-1"}))
+    db.add(CounterProposal(id="offer-1", change_request_id=CID, partner_id=P2, assignment_id=f"a-{P2}",
+                           counter_proposal_id="cp-offer-1", status="open", originator="npci",
+                           justification="One week", negotiation_round=1, payload={"in_response_to": "x"}))
+    db.commit()
+    assert [c.id for c in structured_partner_asks(CID, db)] == ["form-1"]

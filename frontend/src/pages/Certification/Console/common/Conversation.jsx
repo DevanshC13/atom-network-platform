@@ -294,7 +294,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
             <span style={{ fontWeight: 600, color: 'var(--text-secondary)' }}>{m.by}</span>
             <span>{fmtDate(m.at)}</span>
             <Tag kind={m.kind} />
-            <span title={`A2A message type: ${m.task}`} style={{ fontSize: 10.5 }}>{m.question ? 'Question' : right && m.task === 'clarification_response' && !m.replyTo ? 'Note' : taskLabel(m.task)}</span>
+            <span title={`A2A message type: ${m.task}`} style={{ fontSize: 10.5 }}>{m.question ? 'Question' : right && m.task === 'clarification_response' && !m.replyTo ? 'Note' : right && m.task === 'counter_proposal' ? 'Counter-offer' : taskLabel(m.task)}</span>
           </div>
           <div style={{
             padding: '8px 12px', borderRadius: 12, fontSize: 13, lineHeight: 1.55, whiteSpace: 'pre-wrap', color: 'var(--text-primary)',

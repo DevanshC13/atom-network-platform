@@ -237,15 +237,7 @@ def advance_round_no_change(
 
     # No kit change → the partner's open counters are not actioned this round;
     # the original terms stand (the partner may re-counter in the next round).
-    open_cps = (
-        db.query(CounterProposal)
-        .filter(
-            CounterProposal.change_request_id == change_request_id,
-            CounterProposal.status == CounterProposalStatus.OPEN,
-        )
-        .all()
-    )
-    for cp in open_cps:
+    for cp in structured_partner_asks(change_request_id, db):
         cp.status = CounterProposalStatus.REJECTED
         cp.resolution_text = "Reviewed — no kit change made this round."
         cp.resolved_at = now
@@ -296,6 +288,17 @@ def advance_round_no_change(
 
     db.flush()
     return cr, events
+
+
+def structured_partner_asks(change_request_id: str, db: Session) -> list[CounterProposal]:
+    """Open counter-proposals a partner raised through its counter form. Chat lines (their
+    copies) stay open to be answered or decided, and the authority's own counter-offers
+    wait for the partner."""
+    return [cp for cp in db.query(CounterProposal).filter(
+        CounterProposal.change_request_id == change_request_id,
+        CounterProposal.status == CounterProposalStatus.OPEN,
+        CounterProposal.originator != ORIGINATOR_AUTHORITY,
+    ).all() if not is_chat_shadow(cp)]
 
 
 def advance_or_freeze_after_close(
@@ -780,7 +783,10 @@ async def classify_and_cluster_cp(
     classification, disposition, detail = await classify_counter_proposal(cp, db, brd_text)
     cp.brd_classification = classification
     cp.auto_disposition = disposition
-    db.flush()
+    # Commit before every model call or send below. An open transaction holding this row
+    # while the model thinks blocked the operator's reply or decision on the same message
+    # (and, from the event loop, the whole backend) until the model returned.
+    db.commit()
 
     # ── 1b. Auto-resolution ───────────────────────────────────────────────
     # When the classifier reached a confident disposition we settle the CP
@@ -801,6 +807,7 @@ async def classify_and_cluster_cp(
     # first-4-words `cluster_key` exact-match, which split paraphrases apart and
     # trusted the partner-supplied category. The deterministic `cluster_key` is
     # still generated and stored as a stable label / debugging aid.
+    db.commit()
     category = cp.request_category or "general"
     cluster = await _route_to_cluster(cp, category, db)
 
@@ -836,6 +843,7 @@ async def classify_and_cluster_cp(
     # Generate as soon as a cluster has at least one counter-proposal so the
     # PM sees an AI recommendation even on single- or two-partner clusters
     # (was gated to ≥3, which hid the suggestion for most real clusters).
+    db.commit()
     if (cluster.partner_count or 0) >= 1:
         await _refresh_cluster_ai_summary(cluster, db)
 
@@ -1296,12 +1304,19 @@ def collect_round_outcomes(change_request_id: str, db: Session) -> list[dict]:
     # the PM decision when present, else the AI recommendation — so a still-
     # pending cluster the round raised is shown to the planner as context (it
     # decides whether a doc change follows; a 'reject' won't drive one).
+    # What a person decided for each partner (in the console conversation or on a
+    # card) outranks the cluster's PM decision and its AI recommendation.
+    by_group = _decided_this_round(change_request_id, round_start, db)
     clusters = (
         db.query(NegotiationCluster)
         .filter(NegotiationCluster.change_request_id == change_request_id)
         .all()
     )
     for c in clusters:
+        decided_rows = by_group.pop(f"cluster:{c.id}", None)
+        if decided_rows:
+            outcomes.append(_outcome_from_decisions(c.topic_summary or c.category or "", decided_rows))
+            continue
         if round_start and getattr(c, "created_at", None) and c.created_at < round_start:
             continue  # prior round — already handled by an earlier version
         decision = (getattr(c, "pm_decision", None) or getattr(c, "ai_recommendation", None) or "pending")
@@ -1312,6 +1327,9 @@ def collect_round_outcomes(change_request_id: str, db: Session) -> list[dict]:
             "rationale": rationale,
             "documents": [],
         })
+    for decided_rows in by_group.values():   # asks in no cluster: one outcome each
+        for row in decided_rows:
+            outcomes.append(_outcome_from_decisions(row["topic"], [row]))
 
     # 2. Doc-impact from THIS round's queries. The only gate is the round window
     # (so prior rounds — already shipped in an earlier version — don't reappear).
@@ -1344,6 +1362,36 @@ def collect_round_outcomes(change_request_id: str, db: Session) -> list[dict]:
                 "documents": impact.get("documents") or [],
             })
     return outcomes
+
+
+def _decided_this_round(change_request_id: str, round_start, db: Session) -> dict[str, list[dict]]:
+    """Per-partner decisions made since `round_start`, keyed by cluster (or by the ask itself)."""
+    from app.services.cert_console_rollout import Negotiation
+    cr = db.get(ChangeRequest, change_request_id)
+    out: dict[str, list[dict]] = {}
+    for row in Negotiation(db, cr).decided() if cr else []:
+        at = datetime.fromisoformat(row["at"])
+        at = at if at.tzinfo else at.replace(tzinfo=timezone.utc)
+        if round_start is not None:
+            start = round_start if round_start.tzinfo else round_start.replace(tzinfo=timezone.utc)
+            if at < start:
+                continue
+        out.setdefault(row["group"] or row["key"], []).append(row)
+    return out
+
+
+def _outcome_from_decisions(topic: str, rows: list[dict]) -> dict:
+    """One planner outcome from the partners' decisions on one topic. A counter-offer the partner
+    declined is not adopted: the original terms stand for that partner."""
+    verdicts = []
+    lines = []
+    for r in rows:
+        v = "reject" if r["verdict"] == "modify" and not r["intoKit"] else r["verdict"]
+        verdicts.append(v)
+        what = {"accept": "accepted", "reject": "not accepted", "modify": "counter-offered"}[v]
+        lines.append(f"{r['bank']['name']}: {what}" + (f" — {r['note']}" if r.get("note") else ""))
+    return {"topic": topic, "decision": verdicts[0] if len(set(verdicts)) == 1 else "mixed",
+            "rationale": "; ".join(lines), "documents": []}
 
 
 def create_new_version(

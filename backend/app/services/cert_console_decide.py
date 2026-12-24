@@ -75,6 +75,30 @@ def _complete_queries(db: Session, cr_id: str, partner_id: str, query_ids: set) 
             q.status = "completed"
 
 
+async def _tell_repeats(db: Session, p: Pair, cp: CounterProposal, extra: list[CounterProposal],
+                        verdict: str, text: str) -> None:
+    """Each repeated question gets its own answer, tied to its own query_id, so none stays pending on
+    the partner. Accept/Reject repeat the decision; a counter-offer goes out once, and the repeats are
+    answered with a pointer to it."""
+    from app.api import phase_c as pc
+    from app.services.partner_dispatch import notify_partner
+    partner = db.get(PartnerAgent, p.h.partner_id)
+    if partner is None:
+        return
+    for c in extra:
+        if verdict in ("accept", "reject"):
+            await pc._send_counter_decision(partner, p.h.cr_id, c, verdict.upper(), text, db)
+            continue
+        qid = _query_id(c)
+        await notify_partner(partner.id, "clarification_response", {
+            "change_id": p.h.cr_id, "channel": "general", "query_id": qid, "correlation_id": qid,
+            "response": f"Answered together with your earlier message: {text}",
+            "references": [{"type": "query", "id": qid, "relation": "answers"},
+                           {"type": "counter_proposal", "id": cp.counter_proposal_id, "relation": "see"}],
+            "generation_mode": "human_authored", "responded_at": pc.utcnow().isoformat(),
+        }, change_id=p.h.cr_id, label=partner.name, correlation_id=qid, context="console repeat answer")
+
+
 async def decide(db: Session, p: Pair, reply_to: str | None, verdict: str, text: str, user) -> dict:
     """Settle one partner ask (and its same-round repeats) with `verdict`; `text` is the reply the partner reads."""
     from app.api import phase_c as pc
@@ -82,6 +106,8 @@ async def decide(db: Session, p: Pair, reply_to: str | None, verdict: str, text:
 
     if verdict not in VERDICTS:
         raise Refused("Unknown decision")
+    if p.neg.stage() == "frozen":
+        raise Refused("The negotiation is frozen: nothing can change the kit now. Reply to answer instead")
     cp = target_cp(p, reply_to)
     extra = repeats(p, cp)
     cr_id, pid = p.h.cr_id, p.h.partner_id
@@ -105,4 +131,5 @@ async def decide(db: Session, p: Pair, reply_to: str | None, verdict: str, text:
         c.status, c.resolved_at, c.resolved_by, c.resolution_text = _SETTLED[verdict], now, user.id, text
     _complete_queries(db, cr_id, pid, qids)
     db.commit()
+    await _tell_repeats(db, p, cp, extra, verdict, text)
     return {"ok": True, "decision": verdict, "settled": 1 + len(extra)}

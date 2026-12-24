@@ -47,6 +47,8 @@ CHAT_TASKS = {"query", "cert_query", "clarification_response", "counter_proposal
 TXN_TASKS = {"txn_request", "txn_response", "txn_ack"}
 CERT_CHANNEL_FROM = {"ready_for_certification", "certifying", "certified", "ready_for_production", "in_production"}
 DECIDED = ("accepted", "rejected", "countered_back")
+# Log event kinds shown as the A2A message they went out as.
+EVENT_TASK = {"resolution": "counter_decision", "proposal": "counter_proposal"}
 # The partner's answer to the authority's own counter-offer.
 OFFER_STATUS = {"open": "Your counter-offer · waiting for the partner", "accepted": "Your counter-offer · accepted by the partner",
                 "rejected": "Your counter-offer · declined by the partner"}
@@ -129,6 +131,11 @@ class Pair:
         shadows = {c.id: c for c in self.neg.all_cps if c.partner_id == h.partner_id and ro.is_chat_shadow(c)}
         shadow_of_q = {(c.payload or {}).get("query_id"): c for c in shadows.values()}
         hints = self.hints()
+        frozen = self.neg.stage() == "frozen"
+        # The authority's counter-offer → the partner question it answers (via the chat copy it countered).
+        shadow_q_by_cpid = {c.counter_proposal_id: (c.payload or {}).get("query_id") for c in shadows.values()}
+        offer_q = {c.id: shadow_q_by_cpid.get((c.payload or {}).get("in_response_to"))
+                   for c in self.cps.values() if c.originator == ORIGINATOR_AUTHORITY and isinstance(c.payload, dict)}
         from app.services.cert_console_decide import norm
         first_ask: dict[tuple, str] = {}   # (normalised text, round) → shown id of the partner's first open copy
         # Authority rows carry no link to the A2A task they went out as; pair them by text, in order.
@@ -167,7 +174,9 @@ class Pair:
                     offer = cp.originator == ORIGINATOR_AUTHORITY
                     is_open = st == "open" and key in self.open_cp_keys and not offer
                     status = (OFFER_STATUS.get(st, st.capitalize()) if offer else
-                              "Waiting for your decision" if is_open else CP_STATUS.get(st, st.capitalize()))
+                              "Waiting for your decision" if is_open else
+                              "Not decided · negotiation frozen" if st == "open" and frozen else
+                              CP_STATUS.get(st, st.capitalize()))
                     msg.update(task="counter_proposal", card={
                         "type": "offer" if offer else "request", "key": key, "cpId": cp.id,
                         "status": status, "open": is_open})
@@ -186,10 +195,12 @@ class Pair:
                     repeat_of = first_ask.get(ask) if ask and ask[0] else None
                     if ask and ask[0] and not repeat_of:
                         first_ask[ask] = shown_id
+                    decided = st in DECIDED and shadow.id in self.neg.decided_chat_copies()
                     msg.update(id=shown_id, task="cert_query" if channel == "cert" else "query",
                                question={"key": key, "open": key in self.open_q, "unknown": False,
-                                         "decidable": st == "open" and not repeat_of, "repeatOf": repeat_of,
-                                         "decided": CP_STATUS.get(st) if st in DECIDED else None,
+                                         "decidable": st == "open" and not repeat_of and not frozen,
+                                         "repeatOf": repeat_of,
+                                         "decided": CP_STATUS.get(st) if decided else None,
                                          "asked": 1 + len(self.repeats_of(shadow)) if st == "open" and not repeat_of else 1},
                                hints=hints.get(m.correlation_id) or [])
                     q_ids[m.correlation_id] = msg["id"]
@@ -197,14 +208,19 @@ class Pair:
                 self.log_of[msg["id"]] = m.id
                 out.append(msg)
             else:
+                # A counter-offer is written twice (closing the ask, opening the offer) with the same
+                # text; the offer row carries it.
+                if m.event_kind == "resolution" and m.counter_proposal_id in shadows                         and ro._sval(shadows[m.counter_proposal_id].status) == "countered_back":
+                    continue
                 reply = shown.get(m.reply_to_id) if m.reply_to_id else None
                 reply = reply or (q_ids.get(m.correlation_id) if m.correlation_id else None) \
                     or (cp_msg.get(m.counter_proposal_id) if m.counter_proposal_id else None) \
                     or (q_ids.get((shadows[m.counter_proposal_id].payload or {}).get("query_id"))
-                        if m.counter_proposal_id in shadows else None)
+                        if m.counter_proposal_id in shadows else None)                     or q_ids.get(offer_q.get(m.counter_proposal_id))
                 row = {"id": f"nm:{m.id}", "from": "authority",
                        "by": self.users.get(m.author_user_id or m.approved_by or "", AUTHORITY),
-                       "task": m.event_kind or "clarification_response", "replyTo": reply, "mine": True, **base}
+                       "task": EVENT_TASK.get(m.event_kind, m.event_kind) or "clarification_response",
+                       "replyTo": reply, "mine": True, **base}
                 a = sent[m.content].pop(0) if sent.get(m.content) else None
                 if a is not None:
                     # Unknown (no matching task) stays None: the UI must not imply delivered.
