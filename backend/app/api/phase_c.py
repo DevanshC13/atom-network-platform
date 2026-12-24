@@ -37,6 +37,7 @@ from app.agents.cert_triage import triage_failed_tests
 from app.services.a2a_client import send_task_to_partner  # certification sends only
 from app.services.partner_dispatch import notify_partner
 from app.services.negotiation_service import get_or_create_thread
+from app.services.cert_console_rollout import is_chat_shadow
 from app.services.assignment_status import set_status
 from app.services.product_kit_query import latest_kit_doc
 from app.agents.negotiation import draft_negotiation_response
@@ -1222,9 +1223,8 @@ async def approve_and_respond(
             # (ensure_cp_for_query carries its query_id), never the partner's other asks.
             open_cps = [cp for cp in open_cps if (cp.payload or {}).get("query_id") == correlation_id]
         for cp in open_cps:
-            # ACCEPTED is the only non-OPEN status that unblocks progression;
-            # in the unified model it means "answered/resolved by the PM reply".
-            cp.status = CounterProposalStatus.ACCEPTED
+            # A reply answers a chat line's copy; it is not the Authority accepting the ask.
+            cp.status = CounterProposalStatus.ANSWERED if is_chat_shadow(cp) else CounterProposalStatus.ACCEPTED
             cp.resolved_at = utcnow()
             cp.resolved_by = user.id
             cp.resolution_text = body.response_text
@@ -1291,13 +1291,14 @@ async def _send_counter_decision(partner: PartnerAgent, change_id: str, cp: Coun
     they see the counter decision in their chat thread. Async so
     callers (the accept/reject endpoints) can await directly inside
     the FastAPI request loop."""
+    from app.services.negotiation_extended import originating_query_id
     _decision_map = {"ACCEPT": "accepted", "REJECT": "rejected"}
     await notify_partner(
         partner.id,
         A2ATaskType.CLARIFICATION_RESPONSE.value,
         {
-            "message_kind":          "COUNTER_DECISION",
-            "in_response_to":        cp.counter_proposal_id,
+            "message_kind":          "COUNTER_DECISION", "channel": "general",
+            "in_response_to":        cp.counter_proposal_id, "query_id": originating_query_id(cp),
             # v1.1 spec-shaped (A2A v1.0 §counter_decision): the flat decision is
             # wrapped in a per_counter[] array-of-one; clause_ref/modified_text are
             # null pending per-clause capture. Still delivered inside
@@ -1564,7 +1565,7 @@ async def counter_back_proposal(
             partner.id,
             A2ATaskType.CLARIFICATION_RESPONSE.value,
             {
-                "message_kind":         "COUNTER_PROPOSAL",
+                "message_kind":         "COUNTER_PROPOSAL", "channel": "general",
                 "in_response_to":       cp.counter_proposal_id,
                 "counter_proposal_id":  authority_cp_id,
                 "decision":             "COUNTER",

@@ -409,7 +409,7 @@ echo "── Suppression debt ────────────────�
 # Each `noqa` is a silenced linter and each `type: ignore` a silenced type
 # checker. Individually reasonable, collectively a place for real warnings to
 # hide. Ratchets only — no demand to clear them, just a floor that falls.
-ratchet_in_path "noqa suppressions"        "backend/app" '# *noqa'            589
+ratchet_in_path "noqa suppressions"        "backend/app" '# *noqa'            588
 ratchet_in_path "type: ignore suppressions" "backend/app" '# *type: *ignore'  46
 
 echo "── File size ─────────────────────────────────────────────────────"
@@ -511,7 +511,7 @@ hard "bare except clauses"   '^[[:space:]]*except[[:space:]]*:' "$SELF"
 # formatting). At this volume it also hides real failures, and nothing stopped
 # it growing. Ratchet: may fall, never rise. Give each NEW one an inline
 # reason, or narrow the exception type.
-ratchet_in_path "broad except Exception" "backend/app" 'except Exception' 1035
+ratchet_in_path "broad except Exception" "backend/app" 'except Exception' 1033
 
 echo "── Internal vocabulary ───────────────────────────────────────────"
 # Labels that mean something inside one organisation and nothing outside it:

@@ -18,6 +18,9 @@ from app.agents._prompt_safety import wrap_untrusted, ANTI_INJECTION_CLAUSE
 logger = logging.getLogger(__name__)
 
 
+_VERDICTS = ("accept", "modify", "reject")
+
+
 def _loads_json_object(raw: str) -> dict:
     """Tolerant parse of a single JSON object (strips ``` fences).
 
@@ -90,9 +93,12 @@ async def analyze_cluster(
             agent_name="cluster_analyzer",
         )
         data = _loads_json_object(raw)
+        rec = str(data.get("recommendation") or "").strip().lower()
         return {
             "summary": str(data.get("summary", "")) or _fallback_summary(len(justifications), topic_summary),
-            "recommendation": str(data.get("recommendation", "modify")),
+            # No recommendation unless the model gave a valid one: a default here
+            # reads to the operator as advice nobody actually gave.
+            "recommendation": rec if rec in _VERDICTS else None,
             "confidence": float(data.get("confidence", 0.5)),
             "reasoning": str(data.get("reasoning", "")),
         }
@@ -103,7 +109,7 @@ async def analyze_cluster(
             # the category is frozen to the first member and can misrepresent a
             # text-clustered group (the bug behind the misleading heading).
             "summary": _fallback_summary(len(justifications), topic_summary),
-            "recommendation": "modify",
+            "recommendation": None,
             "confidence": 0.5,
             "reasoning": "AI analysis unavailable — PM review required.",
         }

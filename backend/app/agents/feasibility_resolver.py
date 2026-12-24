@@ -434,9 +434,10 @@ async def auto_resolve_background(
             message_text = "\n".join(_parts)
 
         # ── BRD mandatory-violation pre-check (queries only) ──────────────
-        # A small focused LLM call runs BEFORE the full resolver. If the
-        # query targets a non-negotiable BRD requirement we auto-reject here
-        # and return immediately — no resolver LLM, no escalation advisor.
+        # A small focused LLM call runs BEFORE the full resolver. A conflict with a
+        # non-negotiable BRD requirement is stored on the recommendation as
+        # `brd_conflict` for the operator; nothing is sent to the partner here.
+        brd_conflict = None
         if message_type == "query" and not team_input:
             from app.models.phase_c import BRDRequirement
             mandatory_reqs = (
@@ -458,66 +459,10 @@ async def auto_resolve_background(
                     mandatory_reqs, message_text, {}, brd_text_pre
                 )
                 if violates:
-                    logger.info(
-                        "auto_resolve: BRD mandatory violation query=%s req=%s — skipping resolver",
-                        a2a_message_id, req_label,
-                    )
-                    violation_summary = (
-                        f'Auto-rejected: this query contradicts the mandatory BRD requirement'
-                        f' "{req_label}". No further negotiation on this point is accepted.'
-                    )
-                    rec_content = {
-                        "recommended_action": "auto_rejected_brd",
-                        "action_summary": violation_summary,
-                        "draft_response": "",
-                        "reasoning": [reason] if reason else [],
-                        "confidence": "high",
-                        "cited_policy_sections": [],
-                        "cited_change_docs": ["brd"],
-                        "violated_requirement": req_label,
-                        "violated_reason": reason,
-                        "_meta": {
-                            "model_used": "rule:brd_mandatory_check",
-                            "generated_at": datetime.now(timezone.utc).isoformat(),
-                        },
-                    }
-                    db.add(ResolverRecommendation(
-                        change_request_id=change_id,
-                        partner_id=msg.partner_id,
-                        a2a_message_id=a2a_message_id,
-                        message_type="query",
-                        version=1,
-                        content=json.dumps(rec_content),
-                        model_used="rule:brd_mandatory_check",
-                    ))
-                    db.commit()
-                    if partner:
-                        from app.models.phase_c import A2ATaskType
-                        from app.services.partner_dispatch import notify_partner
-                        corr_id = (msg.payload or {}).get("correlation_id") or inner.get("correlation_id")
-                        try:
-                            await notify_partner(
-                                partner.id,
-                                A2ATaskType.CLARIFICATION_RESPONSE.value,
-                                {
-                                    "change_id": change_id,
-                                    "message_kind": "BRD_VIOLATION",
-                                    "requirement": req_label,
-                                    "reason": reason,
-                                    "response": violation_summary,
-                                    "channel": "general",
-                                },
-                                change_id=change_id,
-                                label=partner.name,
-                                correlation_id=corr_id,
-                                context="BRD violation notify",
-                            )
-                        except Exception:
-                            logger.exception(
-                                "auto_resolve: BRD violation A2A notify failed change=%s msg=%s",
-                                change_id, a2a_message_id,
-                            )
-                    return
+                    # A chat line is never answered automatically: the conflict is a
+                    # hint on the recommendation, and a person decides what to send.
+                    logger.info("auto_resolve: query=%s conflicts with mandatory req=%s", a2a_message_id, req_label)
+                    brd_conflict = {"requirement": req_label, "reason": reason}
 
         # Load change docs
         from app.models.brd import BRD
@@ -602,6 +547,8 @@ async def auto_resolve_background(
                     "delivered within 24 hours."
                 )
 
+        if brd_conflict:
+            result["brd_conflict"] = brd_conflict
         meta = result.get("_meta", {})
         row = ResolverRecommendation(
             change_request_id=change_id,

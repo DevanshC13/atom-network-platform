@@ -651,10 +651,13 @@ async def decide_cluster(
     )
     resolution_text = body.decision_text or f"Cluster decision: {body.decision}"
 
-    # Track which CPs were actually open (and thus actually changed).
+    # Track which CPs were actually open (and thus actually changed). A copy minted
+    # from a partner's chat line is not decided here: that line is answered in its
+    # own conversation, so the partner never gets a decision on a question.
+    from app.services.cert_console_rollout import is_chat_shadow
     affected_cps = []
     for cp in cps:
-        if cp.status == CounterProposalStatus.OPEN:
+        if cp.status == CounterProposalStatus.OPEN and not is_chat_shadow(cp):
             cp.status = new_cp_status
             cp.resolution_text = resolution_text
             cp.resolved_at = now

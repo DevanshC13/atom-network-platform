@@ -502,6 +502,16 @@ class AuthorityAgentExecutor(AgentExecutor):
                 result_msg = process_emergency_issue(
                     partner.id, change_id, payload, message, db,
                 )
+            elif task_type == A2ATaskType.EMERGENCY_ISSUE:
+                # Ruling of 20 Nov (group 1): an emergency issue is accepted in
+                # any state of the change, but only with a change_id and a
+                # payload. Without them the receipt is failed, with the reason
+                # as text and no code, never the silent "queued" receipt.
+                message.status = "failed"
+                db.commit()
+                result_msg = (
+                    "emergency_issue needs a change_id and a payload; nothing was recorded"
+                )
             # "status_update" is the legacy wire name for milestone_update —
             # accept both so an in-flight message from an un-upgraded partner
             # is processed instead of acked-and-dropped.

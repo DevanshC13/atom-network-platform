@@ -192,4 +192,4 @@ def test_a_reply_to_one_question_leaves_the_partners_other_asks_open(db, monkeyp
     status = {m.id: m.status for m in db.query(A2AMessage).filter(A2AMessage.task_type == "query")}
     assert status == {"q-corr-1": "completed", "q-corr-2": "submitted"}
     cps = {cp.id: str(getattr(cp.status, "value", cp.status)) for cp in db.query(CounterProposal)}
-    assert cps == {"cp-real": "open", "shadow-corr-1": "accepted", "shadow-corr-2": "open"}
+    assert cps == {"cp-real": "open", "shadow-corr-1": "answered", "shadow-corr-2": "open"}

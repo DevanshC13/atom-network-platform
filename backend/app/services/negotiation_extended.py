@@ -23,6 +23,7 @@ from sqlalchemy.orm import Session
 from app.models.base import generate_uuid, utcnow
 from app.models.change_request import ChangeRequest
 from app.models.phase_c import (
+    ORIGINATOR_AUTHORITY,
     AutoDisposition,
     BRDClassification,
     CounterProposal,
@@ -33,6 +34,7 @@ from app.models.phase_c import (
     PartnerAgent,
     RoundStatus,
 )
+from app.services.cert_console_rollout import is_chat_shadow
 
 
 @dataclass(frozen=True)
@@ -589,13 +591,15 @@ def apply_silent_acceptances(db: Session) -> tuple[list[str], list[RoundEvent]]:
         state.status = RoundStatus.SILENTLY_ACCEPTED.value
         state.closed_at = now
 
-        # Auto-close any open CPs for this (change, partner) as accepted
+        # The partner's silence accepts the Authority's open counters to it. It never
+        # accepts the partner's own asks: those wait for a decision by a person.
         open_cps = (
             db.query(CounterProposal)
             .filter(
                 CounterProposal.change_request_id == state.change_request_id,
                 CounterProposal.partner_id == state.partner_id,
                 CounterProposal.status == CounterProposalStatus.OPEN,
+                CounterProposal.originator == ORIGINATOR_AUTHORITY,
             )
             .all()
         )
@@ -785,7 +789,10 @@ async def classify_and_cluster_cp(
     # to clustering so the PM decides. Auto-resolved CPs still go through
     # clustering so the PM can see patterns across partners (e.g. 3 partners
     # raised the same rejected ask) even though no individual decision is needed.
-    if disposition in (AutoDisposition.AUTO_REJECTED.value, AutoDisposition.AUTO_ACCEPTED.value):
+    # A copy minted from a partner's chat line is never settled automatically:
+    # the partner asked in chat, so a person answers it.
+    if (disposition in (AutoDisposition.AUTO_REJECTED.value, AutoDisposition.AUTO_ACCEPTED.value)
+            and not is_chat_shadow(cp)):
         await _auto_resolve_cp(cp, disposition, db, detail)
 
     # ── 2. Clustering (LLM router) ────────────────────────────────────────
@@ -834,6 +841,20 @@ async def classify_and_cluster_cp(
 
     # ── 4. Conflict detection (simple: two clusters in same category contradict) ──
     _detect_conflicts(cluster, db)
+
+
+def originating_query_id(cp: CounterProposal) -> str | None:
+    """The partner query a counter was raised from, or None.
+
+    A counter raised from a query keeps that query's payload (`query_id`, or
+    `correlation_id` from a partner that sends only that); a partner's own
+    counter_proposal carries its `counter_proposal_id` instead and names no
+    query. Ruling of 20 Nov (group 1): a counter_decision on a query-raised
+    counter carries the originating `query_id`."""
+    p = cp.payload if isinstance(cp.payload, dict) else {}
+    if p.get("counter_proposal_id"):
+        return None
+    return p.get("query_id") or p.get("correlation_id") or None
 
 
 async def _auto_resolve_cp(cp: CounterProposal, disposition: str, db: Session,
@@ -914,6 +935,7 @@ async def _auto_resolve_cp(cp: CounterProposal, disposition: str, db: Session,
                     "change_id":              cp.change_request_id,
                     "decision":               decision,
                     "in_response_to":         cp.counter_proposal_id or cp.id,
+                    "query_id":               originating_query_id(cp),
                     "negotiation_round":      cp.negotiation_round or 1,
                     "resolution_text":        resolution_text,
                     "original_justification": cp.justification or "",
@@ -1114,7 +1136,8 @@ async def reclassify_open_counter_proposals(change_request_id: str, brd_text: st
             cp.brd_classification = classification
             cp.auto_disposition = disposition
             db.flush()
-            if disposition in (AutoDisposition.AUTO_REJECTED.value, AutoDisposition.AUTO_ACCEPTED.value):
+            if (disposition in (AutoDisposition.AUTO_REJECTED.value, AutoDisposition.AUTO_ACCEPTED.value)
+                    and not is_chat_shadow(cp)):
                 # Pull it out of the pending cluster, then settle + notify.
                 _detach_from_cluster(cp, db)
                 await _auto_resolve_cp(cp, disposition, db, detail)  # commits internally
@@ -1141,7 +1164,8 @@ def finalize_negotiation(
     """Lock the negotiation for a change.
 
     - Sets negotiation_finalized_at on the ChangeRequest.
-    - Auto-closes all remaining open CounterProposals as 'auto_closed_finalized'.
+    - Rejects open partner counters that violate a mandatory requirement, stands the
+      Authority's own open counters; other partner asks stay open for a decision.
 
     Returns (change, round_events); the async caller fans the events out via
     send_round_events after commit so partners see round_closed(pm_forced) for
@@ -1170,8 +1194,10 @@ def finalize_negotiation(
     #
     # A violation is REJECTED on finalize, never accepted. This check is deterministic
     # (reads the persisted classification), so it holds in this sync path with no LLM call.
+    #
+    # Nor does finalizing accept a partner's ask nobody decided: it stays OPEN, waiting
+    # for a person. Only the Authority's own open counters stand as sent.
     _violating = 0
-    _unchecked = 0
     for cp in open_cps:
         if cp.brd_classification == BRDClassification.MANDATORY_VIOLATION.value:
             cp.status = CounterProposalStatus.REJECTED
@@ -1181,11 +1207,11 @@ def finalize_negotiation(
                 "mandatory requirement."
             )
             _violating += 1
-        else:
-            if cp.brd_classification in (None, "", BRDClassification.UNCATEGORIZED.value):
-                _unchecked += 1
+        elif cp.originator == ORIGINATOR_AUTHORITY:
             cp.status = CounterProposalStatus.ACCEPTED
             cp.resolution_text = "Negotiation finalized — specs locked by the authority's PM."
+        else:
+            continue
         cp.resolved_at = now
         cp.resolved_by = actor_user_id
 
@@ -1195,32 +1221,6 @@ def finalize_negotiation(
             "mandatory BRD requirements (they were not accepted by the finalize).",
             change_request_id, _violating,
         )
-    if _unchecked:
-        # Accepting counters that never passed a BRD check is a real risk, not a detail —
-        # make it visible rather than letting the PM believe everything was validated.
-        logger.warning(
-            "finalize_negotiation: change=%s accepted %d counter-proposal(s) with NO BRD "
-            "classification — they were never checked against mandatory requirements.",
-            change_request_id, _unchecked,
-        )
-        try:
-            from app.services.notifications import notify
-            from app.models.notification import NotificationType
-            notify(
-                db,
-                title=f"Negotiation finalized with {_unchecked} unchecked counter-proposal(s)",
-                message=(
-                    f"Change {change_request_id} was finalized and {_unchecked} open "
-                    "counter-proposal(s) were accepted without ever being classified "
-                    "against BRD mandatory requirements (no brd_requirements configured, "
-                    "or classification never ran). Review them manually."
-                ),
-                ntype=NotificationType.MANDATORY_REJECTION,
-                related_id=change_request_id,
-            )
-        except Exception:  # noqa: BLE001
-            logger.exception("finalize unchecked-CP notification failed")
-
     # Finalize = close this round now (the PM ends it early instead of waiting
     # for the deadline). Close any OPEN round states so the change moves to
     # "round closed → prepare next version" (open_rounds → 0). This is NOT the

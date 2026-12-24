@@ -45,7 +45,7 @@ CHAT_TASKS = {"query", "cert_query", "clarification_response", "counter_proposal
               "blocker", "blocker_report", "blocker_status_update", "blocker_resolution", "change_communication"}
 TXN_TASKS = {"txn_request", "txn_response", "txn_ack"}
 CERT_CHANNEL_FROM = {"ready_for_certification", "certifying", "certified", "ready_for_production", "in_production"}
-CP_STATUS = {"accepted": "Accepted", "rejected": "Not accepted", "countered_back": "Counter-offer sent · waiting for the partner"}
+CP_STATUS = {"accepted": "Accepted", "answered": "Answered", "rejected": "Not accepted", "countered_back": "Counter-offer sent · waiting for the partner"}
 # A2AMessage.status of an outbound task → chat delivery state ('sent' = handed over, not yet acknowledged).
 DELIVERY = {"delivered": "delivered", "completed": "delivered", "delivery_failed": "failed", "failed": "failed",
             "pending": "queued"}
@@ -387,7 +387,7 @@ async def send_to_bank(db: Session, cr_id: str, partner_id: str, kind: str, text
             payload = cp.payload if isinstance(cp.payload, dict) else {}
             if ro.is_chat_shadow(cp) and correlation_id in (payload.get("query_id"), payload.get("correlation_id")):
                 cp.status, cp.resolved_at, cp.resolved_by, cp.resolution_text = (
-                    CounterProposalStatus.ACCEPTED, now, user.id, text)
+                    CounterProposalStatus.ANSWERED, now, user.id, text)
     partner = db.get(PartnerAgent, partner_id)
     if partner:
         payload = {"change_id": cr_id, "channel": kind, "response": text, "responded_at": now.isoformat(),

@@ -82,7 +82,8 @@ def test_the_migrated_modules_hold_no_direct_sends():
         "services/change_dispatch.py",
         "services/negotiation_extended.py",
         "services/kit_revision_runner.py",
-        "agents/feasibility_resolver.py",
+        # agents/feasibility_resolver.py sends nothing any more: a chat line is never
+        # answered automatically. The repo-wide scan above still guards it.
         "api/negotiation_mgmt.py",
     ]
     for rel in migrated:

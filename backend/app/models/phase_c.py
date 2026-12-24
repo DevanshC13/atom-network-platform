@@ -201,6 +201,7 @@ class CounterProposalStatus(str, enum.Enum):
     REJECTED        = "rejected"         # other side rejected — orig stays as default unless they re-counter
     COUNTERED_BACK  = "countered_back"   # other side proposed their own counter — see new row with opposite originator
     WITHDRAWN       = "withdrawn"        # originator withdrew (rare)
+    ANSWERED        = "answered"         # a chat line's copy that the Authority answered — not an acceptance
 
 
 class BlockerSeverity(str, enum.Enum):
