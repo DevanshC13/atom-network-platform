@@ -26,7 +26,7 @@ import { PLAIN_STATUS, ATTENTION_KIND } from '../common/glossary'
 import { C, ago } from '../common/theme'
 import { rolloutNeeds, PRE_CERT } from '../common/rolloutApi'
 import { LinkBtn } from './rolloutBits'
-import { EXPLORE, ROLLOUT, AGING, useEntityLabels, negotiationPath } from './paths'
+import { EXPLORE, ROLLOUT, AGING, useEntityLabels, messagesPath } from './paths'
 
 const card = { border: '1px solid var(--border)', borderRadius: 10, background: 'var(--pv-card)' }
 const fmtN = (n) => (n >= 10_000 ? `${Math.round(n / 1000)}k` : n >= 1000 ? `${(n / 1000).toFixed(1)}k` : String(n))
@@ -136,8 +136,8 @@ export default function Dashboard() {
   const sel = s.status || ''
   const selV = PLAIN_STATUS[sel]
   const listTitle = selV ? selV.label : 'All certifications'
-  // A partner blocked before certification is a rollout matter: its blocker is resolved in Negotiation.
-  const open = (row) => nav(PRE_CERT.includes(row.status) && row.flags.includes('blocked') ? negotiationPath(row.crId) : `${EXPLORE}/cert/${row.cflowId}`)
+  // A partner blocked before certification: its blocker is resolved from the card in its conversation.
+  const open = (row) => nav(PRE_CERT.includes(row.status) && row.flags.includes('blocked') ? messagesPath(row.crId, row.bankId) : `${EXPLORE}/cert/${row.cflowId}`)
 
   return (
     <div style={{ display: 'grid', gap: 12 }}>

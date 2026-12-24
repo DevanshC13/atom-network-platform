@@ -23,6 +23,7 @@ handled" is a marker row (``event_kind='handled'``).
 """
 from __future__ import annotations
 
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 
@@ -31,7 +32,7 @@ from sqlalchemy.orm import Session
 
 from app.models.change_request import ChangeRequest
 from app.models.phase_c import (
-    A2ADirection, A2AMessage, A2ATaskType, Blocker, BlockerStatus, ChangePartnerAssignment, CounterProposal,
+    ORIGINATOR_AUTHORITY, A2ADirection, A2AMessage, A2ATaskType, Blocker, BlockerStatus, ChangePartnerAssignment, CounterProposal,
     CounterProposalStatus, NegotiationMessage, NegotiationRole, NegotiationThread, PartnerAgent,
 )
 from app.models.user import User
@@ -45,11 +46,17 @@ CHAT_TASKS = {"query", "cert_query", "clarification_response", "counter_proposal
               "blocker", "blocker_report", "blocker_status_update", "blocker_resolution", "change_communication"}
 TXN_TASKS = {"txn_request", "txn_response", "txn_ack"}
 CERT_CHANNEL_FROM = {"ready_for_certification", "certifying", "certified", "ready_for_production", "in_production"}
+DECIDED = ("accepted", "rejected", "countered_back")
+# The partner's answer to the authority's own counter-offer.
+OFFER_STATUS = {"open": "Your counter-offer · waiting for the partner", "accepted": "Your counter-offer · accepted by the partner",
+                "rejected": "Your counter-offer · declined by the partner"}
 CP_STATUS = {"accepted": "Accepted", "answered": "Answered", "rejected": "Not accepted", "countered_back": "Counter-offer sent · waiting for the partner"}
 # A2AMessage.status of an outbound task → chat delivery state ('sent' = handed over, not yet acknowledged).
 DELIVERY = {"delivered": "delivered", "completed": "delivered", "delivery_failed": "failed", "failed": "failed",
             "pending": "queued"}
 HANDLED = "handled"
+# Resolver actions that read a message as asking for a change rather than for an answer.
+CHANGE_REQUEST_ACTIONS = ("refine_kit", "placeholder", "wait_for_round_close")
 AUTHORITY = "Authority"
 
 
@@ -119,6 +126,11 @@ class Pair:
         shown: dict[str, str] = {}         # log row id → the id it is shown under
         q_ids: dict[str, str] = {}         # correlation_id → shown id of the partner's question
         cp_msg: dict[str, str] = {}        # counter_proposal_id → shown id of the partner's request
+        shadows = {c.id: c for c in self.neg.all_cps if c.partner_id == h.partner_id and ro.is_chat_shadow(c)}
+        shadow_of_q = {(c.payload or {}).get("query_id"): c for c in shadows.values()}
+        hints = self.hints()
+        from app.services.cert_console_decide import norm
+        first_ask: dict[tuple, str] = {}   # (normalised text, round) → shown id of the partner's first open copy
         # Authority rows carry no link to the A2A task they went out as; pair them by text, in order.
         sent: dict[str, list[A2AMessage]] = {}
         for a in self.a2a:
@@ -152,21 +164,34 @@ class Pair:
                 if cp is not None:
                     st = ro._sval(cp.status)
                     key = self._cp_key(cp)
-                    is_open = st == "open" and key in self.open_cp_keys
+                    offer = cp.originator == ORIGINATOR_AUTHORITY
+                    is_open = st == "open" and key in self.open_cp_keys and not offer
+                    status = (OFFER_STATUS.get(st, st.capitalize()) if offer else
+                              "Waiting for your decision" if is_open else CP_STATUS.get(st, st.capitalize()))
                     msg.update(task="counter_proposal", card={
-                        "type": "request", "key": key,
-                        "status": "Waiting for your decision" if is_open else CP_STATUS.get(st, st.capitalize()),
-                        "open": is_open})
+                        "type": "offer" if offer else "request", "key": key, "cpId": cp.id,
+                        "status": status, "open": is_open})
                     cp_msg.setdefault(cp.id, msg["id"])
                 elif b is not None and m.event_kind in (None, "blocker"):
                     is_open = b.status == BlockerStatus.OPEN
                     msg.update(task="blocker", card={
                         "type": "blocker", "key": f"blocker:{h.partner_id}:{b.id}",
-                        "status": "Open — resolve it in Negotiation" if is_open else "Resolved", "open": is_open})
+                        "status": "Open" if is_open else "Resolved", "open": is_open})
                 elif m.correlation_id and m.correlation_id not in q_ids:
                     key = f"question:{h.partner_id}:{channel}:{m.correlation_id}"
-                    msg.update(id=f"q:{channel}:{m.correlation_id}", task="cert_query" if channel == "cert" else "query",
-                               question={"key": key, "open": key in self.open_q, "unknown": False})
+                    shadow = shadow_of_q.get(m.correlation_id)
+                    st = ro._sval(shadow.status) if shadow is not None else None
+                    shown_id = f"q:{channel}:{m.correlation_id}"
+                    ask = (norm(shadow.justification), shadow.negotiation_round) if st == "open" else None
+                    repeat_of = first_ask.get(ask) if ask and ask[0] else None
+                    if ask and ask[0] and not repeat_of:
+                        first_ask[ask] = shown_id
+                    msg.update(id=shown_id, task="cert_query" if channel == "cert" else "query",
+                               question={"key": key, "open": key in self.open_q, "unknown": False,
+                                         "decidable": st == "open" and not repeat_of, "repeatOf": repeat_of,
+                                         "decided": CP_STATUS.get(st) if st in DECIDED else None,
+                                         "asked": 1 + len(self.repeats_of(shadow)) if st == "open" and not repeat_of else 1},
+                               hints=hints.get(m.correlation_id) or [])
                     q_ids[m.correlation_id] = msg["id"]
                 shown[m.id] = msg["id"]
                 self.log_of[msg["id"]] = m.id
@@ -174,7 +199,9 @@ class Pair:
             else:
                 reply = shown.get(m.reply_to_id) if m.reply_to_id else None
                 reply = reply or (q_ids.get(m.correlation_id) if m.correlation_id else None) \
-                    or (cp_msg.get(m.counter_proposal_id) if m.counter_proposal_id else None)
+                    or (cp_msg.get(m.counter_proposal_id) if m.counter_proposal_id else None) \
+                    or (q_ids.get((shadows[m.counter_proposal_id].payload or {}).get("query_id"))
+                        if m.counter_proposal_id in shadows else None)
                 row = {"id": f"nm:{m.id}", "from": "authority",
                        "by": self.users.get(m.author_user_id or m.approved_by or "", AUTHORITY),
                        "task": m.event_kind or "clarification_response", "replyTo": reply, "mine": True, **base}
@@ -220,6 +247,48 @@ class Pair:
                         "text": text if isinstance(text, str) else "", "at": ro._iso(a.created_at),
                         "latencyMs": a.latency_ms, "status": a.status, "payload": _short_payload(inner)})
         out.sort(key=lambda m: m["at"] or "")
+        return out
+
+    def repeats_of(self, cp: CounterProposal | None) -> list[CounterProposal]:
+        if cp is None:
+            return []
+        from app.services.cert_console_decide import repeats
+        return repeats(self, cp)
+
+    def hints(self) -> dict[str, list[dict]]:
+        """Advisory notes per partner question (correlation id): what the resolver made of it, a BRD
+        conflict it found, and other partners asking about the same thing. Nothing here decides."""
+        from app.models.resolver_recommendation import ResolverRecommendation
+        corr_of = {a.id: ro.query_correlation(a) for a in self.a2a
+                   if ro._sval(a.direction) == "inbound" and a.task_type in ("query", "cert_query")}
+        out: dict[str, list[dict]] = {}
+        recs = self.db.scalars(select(ResolverRecommendation).where(
+            ResolverRecommendation.a2a_message_id.in_(list(corr_of)))
+            .order_by(ResolverRecommendation.created_at)).all() if corr_of else []
+        latest = {r.a2a_message_id: r for r in recs}
+        for aid, r in latest.items():
+            try:
+                body = json.loads(r.content)
+            except ValueError:
+                continue
+            notes = out.setdefault(corr_of[aid], [])
+            if body.get("recommended_action") in CHANGE_REQUEST_ACTIONS:
+                notes.append({"type": "change_request", "text": "Looks like a change request"})
+            conflict = body.get("brd_conflict")
+            if isinstance(conflict, dict):
+                notes.append({"type": "brd_conflict",
+                              "text": f"Conflicts with mandatory requirement {conflict.get('requirement') or ''}".strip(),
+                              "why": conflict.get("reason") or ""})
+        for c in self.neg.all_cps:
+            if c.partner_id != self.h.partner_id or not ro.is_chat_shadow(c) or c.id not in self.neg.cluster_of:
+                continue
+            cluster = self.neg.cluster_of[c.id]
+            others = sorted({x.partner_id for x in self.neg.all_cps if self.neg.cluster_of.get(x.id) == cluster}
+                            - {self.h.partner_id})
+            if others:
+                out.setdefault((c.payload or {}).get("query_id"), []).append({
+                    "type": "others", "text": f"{len(others)} other partner{'s' if len(others) > 1 else ''} asked about this",
+                    "convs": [{"id": f"{self.h.cr_id}:{o}", "bank": self.neg.names.get(o, o)} for o in others]})
         return out
 
     def channels(self) -> list[str]:
@@ -284,8 +353,14 @@ def _desc(s: str | None):
     return tuple(-ord(c) for c in (s or ""))
 
 
+def _left(r: dict) -> str:
+    return r["deadline"] or "~"   # no open round sorts after any deadline
+
+
 SORTS = {
-    "waiting": lambda r: (not r["waiting"], _desc(r["at"])),
+    # Waiting on the authority first; among those, the partner whose round closes soonest.
+    "waiting": lambda r: (not r["waiting"], _left(r) if r["waiting"] else "", _desc(r["at"])),
+    "deadline": lambda r: (_left(r), _desc(r["at"])),
     "newest": lambda r: _desc(r["at"]),
     "oldest": lambda r: r["at"] or "",
     "bank": lambda r: (r["bank"].lower(), r["crTitle"].lower()),
@@ -315,6 +390,10 @@ def list_conversations(db: Session, change_ids: list[str], f: dict) -> dict:
                  and (not q or q in h.partner_name.lower() or q in h.org_id.lower() or q in h.cr_title.lower())
                  and (any(m.get("agent") for m in msgs) if kind == "a2a" else not kind or any(m["kind"] == kind for m in msgs)))
         bank_msgs = [m for m in msgs if m["from"] == "bank" and not m.get("agent")]
+        neg = negotiations[h.cr_id]
+        offers = [c for c in neg.all_cps if c.partner_id == h.partner_id and c.originator == ORIGINATOR_AUTHORITY
+                  and c.status == CounterProposalStatus.OPEN]
+        rounds = [r.deadline_at for r in neg.rounds if r.partner_id == h.partner_id and r.status == "open"]
         rows.append({
             "id": f"{h.cr_id}:{h.partner_id}", "crId": h.cr_id, "bankId": h.partner_id, "bank": h.partner_name,
             "orgId": h.org_id, "crTitle": h.cr_title,
@@ -323,12 +402,15 @@ def list_conversations(db: Session, change_ids: list[str], f: dict) -> dict:
             "at": last["at"], "waiting": waiting(msgs),
             "open": sum(_open_by(msgs).values()), "openBy": _open_by(msgs),
             "lastBankAt": bank_msgs[-1]["at"] if bank_msgs else None, "unread": False, "match": match,
+            "awaitingPartner": len(offers), "deadline": ro._iso(min(rounds)) if rounds else None,
         })
-    shown = [r for r in rows if r["match"] and (not f.get("waiting") or r["waiting"])]
+    shown = [r for r in rows if r["match"] and (not f.get("waiting") or r["waiting"])
+             and (not f.get("awaitingPartner") or r["awaitingPartner"])]
     shown.sort(key=SORTS.get(f.get("sort") or "waiting", SORTS["waiting"]))
     page, size = max(1, int(f.get("page") or 1)), int(f.get("pageSize") or 25)
     return {"items": shown[(page - 1) * size: page * size], "total": len(shown), "all": len(rows),
-            "waiting": sum(r["waiting"] for r in rows), "page": page, "pageSize": size}
+            "waiting": sum(r["waiting"] for r in rows), "awaitingPartner": sum(bool(r["awaitingPartner"]) for r in rows),
+            "page": page, "pageSize": size}
 
 
 # ── Sending: the single write path for authority → partner chat ───────────
@@ -352,7 +434,7 @@ def reply_plan(p: Pair, channel: str, reply_to: str | None) -> dict:
         return {"kind": ch, "correlation_id": corr}
     card = (target or {}).get("card") or {}
     if card.get("type") == "request":
-        raise Refused("Decide requests in Negotiation — a reply here would settle them")
+        raise Refused("Choose Accept, Counter-offer or Reject to settle this request")
     if card.get("type") == "blocker":
         return {"kind": "blocker", "blocker_id": card["key"].split(":", 2)[2]}
     if (target or {}).get("kind") == "blocker" or channel == "blocker":

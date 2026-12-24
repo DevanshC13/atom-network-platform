@@ -33,14 +33,14 @@ export function MessagesPage() {
   const dq = useDebounced(s.mq || '', 200)
   const { crLabel } = useEntityLabels(s.mcr, '')
   const keep = { c: id, mq: s.mq, mw: s.mw, mk: s.mk, mcr: s.mcr, ms: s.ms, mt: s.mt }
-  const f = { q: dq, waiting: s.mw === '1', kind: s.mk || '', cr: s.mcr || '', ptype: s.mt || '', sort: s.ms || 'waiting' }
+  const f = { q: dq, waiting: s.mw === '1', awaitingPartner: s.mw === 'p', kind: s.mk || '', cr: s.mcr || '', ptype: s.mt || '', sort: s.ms || 'waiting' }
   const anyFilter = !!(s.mq || s.mw || s.mk || s.mcr || s.ms || s.mt)
   return (
     <div style={{ display: 'grid', gridTemplateColumns: 'minmax(320px, 400px) 1fr', gap: 12, height: 'calc(100vh - 150px)', minHeight: 520 }}>
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0 }}>
         <SearchInput label="Search conversations" placeholder="Bank, org id or change" value={s.mq || ''} onChange={v => set({ ...keep, mq: v })} width="100%" />
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Segmented label="Show" value={s.mw === '1' ? '1' : ''} onChange={(v) => set({ ...keep, mw: v })} options={[['', 'All'], ['1', 'Waiting on you']]} />
+          <Segmented label="Show" value={s.mw === '1' ? '1' : ''} onChange={(v) => set({ ...keep, mw: v })} options={[['', 'All'], ['1', 'Waiting on you'], ['p', 'Waiting on partner']]} />
           <Select aria-label="Channel" value={s.mk || ''} onChange={e => set({ ...keep, mk: e.target.value })} style={{ width: 'auto', flex: 1, minWidth: 120 }}
             options={[{ value: '', label: 'Any channel' }, { value: 'negotiation', label: 'Negotiation' }, { value: 'blocker', label: 'Blockers' }, { value: 'certification', label: 'Certification' }, { value: 'a2a', label: 'Has agent messages' }]} />
           <Select aria-label="Partner type" value={s.mt || ''} onChange={e => set({ ...keep, mt: e.target.value })} style={{ width: 'auto' }}
@@ -49,7 +49,7 @@ export function MessagesPage() {
         <div style={{ display: 'flex', gap: 6, alignItems: 'center' }}>
           <div style={{ flex: 1, minWidth: 0 }}><EntityCombobox kind="cr" width="100%" value={s.mcr || ''} valueLabel={crLabel} onSelect={(c) => set({ ...keep, mcr: c?.id || '' })} placeholder="Any change" /></div>
           <Select aria-label="Sort" value={s.ms || 'waiting'} onChange={e => set({ ...keep, ms: e.target.value === 'waiting' ? '' : e.target.value })} style={{ width: 'auto' }}
-            options={[{ value: 'waiting', label: 'Waiting first' }, { value: 'newest', label: 'Newest' }, { value: 'oldest', label: 'Oldest' }, { value: 'bank', label: 'Bank A–Z' }]} />
+            options={[{ value: 'waiting', label: 'Waiting first' }, { value: 'deadline', label: 'Round closing soonest' }, { value: 'newest', label: 'Newest' }, { value: 'oldest', label: 'Oldest' }, { value: 'bank', label: 'Bank A–Z' }]} />
         </div>
         {anyFilter && <button className="pv-link" onClick={() => set({ c: id, mq: '', mw: '', mk: '', mcr: '', ms: '', mt: '' })} style={{ alignSelf: 'flex-start', border: 'none', background: 'none', padding: 0, fontSize: 12, cursor: 'pointer' }}>Clear filters</button>}
         <ConversationList f={f} selected={id} onOpen={(row) => set({ ...keep, c: row.id }, { push: true })} />

@@ -29,6 +29,7 @@ def db():
     import app.models  # noqa: F401 — register models
     from app.core.database import Base
     from app.models.change_request import ChangeRequest
+    from app.models.user import User
     from app.models.phase_c import (
         A2AMessage, Blocker, ChangePartnerAssignment, CounterProposal, NegotiationCluster,
         NegotiationClusterMember, NegotiationMessage, NegotiationRoundState, NegotiationThread,
@@ -39,7 +40,7 @@ def db():
     Base.metadata.create_all(engine, tables=[t.__table__ for t in (
         ChangeRequest, PartnerAgent, ChangePartnerAssignment, A2AMessage, Blocker, CounterProposal,
         NegotiationCluster, NegotiationClusterMember, NegotiationRoundState, NegotiationThread,
-        NegotiationMessage,
+        NegotiationMessage, User,
     )])
     s = sessionmaker(bind=engine)()
     s.add(ChangeRequest(id=CID, initial_prompt="x", title="Escalation API", created_by="u1", negotiation_version=1))
@@ -85,6 +86,7 @@ def _question(db, pid, corr, text, msg_id=None):
 
 def _view(db):
     from app.models.change_request import ChangeRequest
+    from app.models.user import User
     from app.services import cert_console_rollout as ro
     return ro.Negotiation(db, db.get(ChangeRequest, CID))
 

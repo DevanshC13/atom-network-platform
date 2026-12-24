@@ -47,7 +47,7 @@ function groupByBank(items) {
 
 const row = { display: 'flex', width: '100%', overflow: 'hidden', gap: 10, alignItems: 'center', textAlign: 'left', border: 'none', borderBottom: '1px solid var(--border-subtle)', cursor: 'pointer', color: 'var(--text-primary)' }
 const ellipsis = { overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap', minWidth: 0 }
-/** What a row waits on, split by what settles it: requests and blockers are decided in Negotiation, questions answered by Reply. */
+/** What a row waits on: requests (decided in the reply), blockers (marked resolved) and questions (answered). */
 function openText(t) {
   if (!t.openBy) return `${t.open} to decide`
   const b = t.openBy
@@ -58,6 +58,12 @@ function lastBy(last, who) {
   if (last.agent) return last.from === 'authority' ? 'Atom: ' : 'Bank agent: '
   if (last.from !== 'authority') return ''
   return !last.by || last.by === who ? 'You: ' : `${last.by}: `
+}
+/** Time left in the partner's open round window. */
+function left(iso) {
+  const h = (new Date(iso).getTime() - Date.now()) / 3_600_000
+  if (h <= 0) return 'round window closed'
+  return h < 1 ? `round closes in ${Math.max(1, Math.round(h * 60))} min` : h < 48 ? `round closes in ${Math.round(h)} h` : `round closes in ${Math.round(h / 24)} days`
 }
 const Dot = ({ label }) => <span aria-label={label} title={label} style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--accent)', flexShrink: 0, alignSelf: 'center' }} />
 
@@ -87,7 +93,7 @@ export default function ConversationList({ f = {}, selected, onOpen, pageSize = 
   return (
     <div style={{ display: 'flex', flexDirection: 'column', gap: 6, flex: 1, minHeight: 0 }}>
       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
-        <b style={{ color: 'var(--text-primary)' }}>{n(data.waiting)} waiting on you</b> · {n(groups.length)} bank{groups.length === 1 ? '' : 's'} · {n(data.all)} conversations{filtered && <> · showing {n(data.total)}</>}
+        <b style={{ color: 'var(--text-primary)' }}>{n(data.waiting)} waiting on you</b>{data.awaitingPartner > 0 && <> · {n(data.awaitingPartner)} waiting on partners</>} · {n(groups.length)} bank{groups.length === 1 ? '' : 's'} · {n(data.all)} conversations{filtered && <> · showing {n(data.total)}</>}
       </div>
       {!groups.length ? <Empty title="No conversations">{filtered ? 'Nothing matches these filters.' : 'Banks write here once they have the kit.'}</Empty> : (
       <div aria-label="Conversations by bank" style={{ flex: 1, minHeight: 0, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 10 }}>
@@ -131,6 +137,11 @@ export default function ConversationList({ f = {}, selected, onOpen, pageSize = 
                             </span>
                             {t.waiting && <span style={{ marginLeft: 'auto', color: C.amber, fontWeight: 600, whiteSpace: 'nowrap', fontSize: 11 }}>{t.open ? openText(t) : 'Reply needed'}</span>}
                           </span>
+                          {(t.awaitingPartner > 0 || (t.waiting && t.deadline)) && (
+                            <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>
+                              {[t.awaitingPartner > 0 && `${t.awaitingPartner === 1 ? 'Counter-offer' : `${t.awaitingPartner} counter-offers`} waiting on the partner`, t.deadline && left(t.deadline)].filter(Boolean).join(' · ')}
+                            </span>
+                          )}
                         </span>
                       </button>
                     )

@@ -12,7 +12,9 @@
  *   - the negotiation agent's unsent AI drafts, marked as such (never counted as the authority answering)
  *   - typing under "Suggested replies to X" answers X, exactly as picking a suggestion does
  *   - "Mark as handled": the bank's last line needs no answer, and nothing is sent to the bank
- * Requests and blockers are only ever DECIDED in Negotiation; here they are cards that link there.
+ * A bank's ask is decided here, in the reply: Accept, Counter-offer or Reject goes to that bank as one
+ * decision tied to its own message; a plain Reply only answers. Blockers are marked resolved from their
+ * card. The hints under a bank message are advisory — nothing is decided for the operator.
  */
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
 import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
@@ -20,6 +22,8 @@ import { Link } from 'react-router-dom'
 import { ArrowDown, Bot, Check, CheckCheck, Copy, CornerUpLeft, RefreshCw, Send, ShieldCheck, Sparkles, X } from 'lucide-react'
 import { listA2ALogs } from './previewApi'
 import { getConversation, sendMessage, retryMessage, suggestReplies, markSeen, markHandled, KIND_LABEL } from './conversationApi'
+import { decideRequest } from './rolloutApi'
+import ResolveBlockerDialog from './ResolveBlockerDialog'
 import { useRole } from './role'
 import { Btn } from './ui'
 import { ArrowLink } from './bits'
@@ -34,6 +38,14 @@ const FILTERS = [['all', 'All'], ['negotiation', 'Negotiation'], ['blocker', 'Bl
 const KIND_COLOR = { negotiation: C.purple, blocker: C.rose, certification: C.blue, a2a: C.cyan }
 const DRAFTS = new Map() // conversation id → unsent text; survives switching conversations
 const clip = (s, n = 90) => (s.length > n ? `${s.slice(0, n - 1)}…` : s)
+const DECISIONS = [['reply', 'Reply'], ['accept', 'Accept'], ['counter', 'Counter-offer'], ['reject', 'Reject']]
+const DECISION_NOTE = {
+  reply: 'Answers the message — it is not a decision on the request',
+  accept: 'Accepts this bank’s request; your text goes with the decision',
+  counter: 'Offers this bank your terms instead; the bank can accept or answer',
+  reject: 'Declines this bank’s request; give the reason',
+}
+const HINT_COLOR = { brd_conflict: 'var(--danger)', change_request: C.amber, others: 'var(--text-secondary)' }
 
 function Tag({ kind }) {
   const color = KIND_COLOR[kind] || C.grey
@@ -106,6 +118,8 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   const [payload, setPayload] = useState(null) // agent message id whose payload is open
   const [sentTo, setSentTo] = useState(null) // channel of the message just sent, for the composer's confirmation
   const [asNote, setAsNote] = useState(null) // id of the suggested-reply target the user chose to send a note past
+  const [decision, setDecision] = useState(null) // reply | accept | counter | reject, for the message being answered
+  const [resolving, setResolving] = useState(null) // the blocker card whose "Mark resolved" dialog is open
   const scroller = useRef(null)
   const atBottom = useRef(true)
   const box = useRef(null)
@@ -156,8 +170,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   // From every chat message, not the Show filter: what waits on you doesn't change with what you're looking at.
   const lastBank = [...chatMsgs].reverse().find(m => m.from === 'bank' && !m.agent)
   const openQuestion = [...chatMsgs].reverse().find(m => m.question?.open)
-  // A request is decided in Negotiation, never answered by a reply.
-  const autoTarget = openQuestion || (lastBank && lastBank.card?.type !== 'request' && !answered.has(lastBank.id) && bankLast ? lastBank : null)
+  const autoTarget = openQuestion || (lastBank && (lastBank.card?.type !== 'request' || lastBank.card.open) && !answered.has(lastBank.id) && bankLast ? lastBank : null)
   const target = view !== 'chat' ? null : reply?.from === 'bank' && !reply.agent ? reply : !reply ? autoTarget : null
   const sugg = useQuery({ queryKey: ['conv', 'sugg', id, target?.id, regen], queryFn: () => suggestReplies(id, target.id, regen), enabled: !!target && canOperate, staleTime: Infinity })
   // Text typed while suggested replies for a message are shown answers that message — the same
@@ -165,6 +178,12 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   const implicit = !replyTo && target && asNote !== target.id ? target : null
   const answering = reply || implicit
   const draftFor = target && msgs.find(m => m.draft && m.replyTo === target.id)
+  // A request card must be decided; a bank's chat line before the freeze may be answered or decided.
+  const mustDecide = answering?.card?.type === 'request' && answering.card.open
+  const canDecide = mustDecide || !!answering?.question?.decidable
+  const dec = canDecide ? (decision || (mustDecide ? null : 'reply')) : 'reply'
+  const answeringId = answering?.id
+  useEffect(() => { setDecision(null) }, [answeringId])
   const openN = msgs.filter(m => m.question?.open || m.card?.open).length
 
   const channel = answering?.question ? answering.kind : (channelPick && data?.channels.includes(channelPick) ? channelPick : null)
@@ -173,7 +192,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
     || data?.channels[0] || 'negotiation'
 
   const send = useMutation({
-    mutationFn: () => sendMessage(id, { text, channel, replyTo: answering?.id || null, by: who }),
+    mutationFn: () => sendMessage(id, { text, channel, replyTo: answering?.id || null, by: who, decision: dec === 'reply' ? null : dec }),
     onSuccess: () => {
       // A message sent to a channel the Show filter hides would vanish: show everything instead.
       if (filter !== 'all' && filter !== channel) setFilter('all')
@@ -240,7 +259,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   if (conv.error) return <div style={{ fontSize: 12, ...muted }}>{conv.error.message}</div>
   if (!data) return <span className="skeleton" style={{ width: '50%', height: 14 }} />
   const counts = Object.fromEntries(FILTERS.map(([k]) => [k, k === 'all' ? chatMsgs.length : chatMsgs.filter(m => m.kind === k).length]))
-  const canSend = canOperate && !!text.trim() && !send.isPending && typing == null
+  const canSend = canOperate && !!text.trim() && !send.isPending && typing == null && !!dec
 
   const bubble = (m) => {
     const right = m.from === 'authority'
@@ -299,8 +318,23 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
             {payload === m.id && <pre className="id-mono" style={{ fontSize: 11, background: 'var(--bg-elevated)', border: '1px solid var(--border)', borderRadius: 6, padding: 8, margin: '6px 0 0', overflow: 'auto', whiteSpace: 'pre' }}>{JSON.stringify(m.payload, null, 2)}</pre>}
             {m.card && (
               <div style={{ marginTop: 8, padding: '6px 8px', borderRadius: 6, background: 'var(--bg-base)', border: '1px solid var(--border-subtle)', display: 'flex', gap: 10, alignItems: 'center', fontSize: 11.5, whiteSpace: 'normal' }}>
-                <span style={{ flex: 1, color: m.card.open ? C.amber : 'var(--text-secondary)' }}>{m.card.type === 'blocker' ? 'Blocker' : 'Request'} · {m.card.status}</span>
-                {onDecide && (m.card.open || m.card.type === 'request') && <ArrowLink onClick={() => onDecide(data.crId)}>{m.card.open ? 'Decide in Negotiation' : 'See in Negotiation'}</ArrowLink>}
+                <span style={{ flex: 1, color: m.card.open ? C.amber : 'var(--text-secondary)' }}>{m.card.type === 'offer' ? m.card.status : `${m.card.type === 'blocker' ? 'Blocker' : 'Request'} · ${m.card.status}`}</span>
+                {m.card.type === 'request' && m.card.open && canOperate && <button onClick={() => startReply(m)} style={{ ...actBtn, color: 'var(--accent)', fontWeight: 600 }}>Decide</button>}
+                {m.card.type === 'blocker' && m.card.open && canOperate && <button onClick={() => setResolving(m)} style={{ ...actBtn, color: 'var(--accent)', fontWeight: 600 }}>Mark resolved</button>}
+                {onDecide && m.card.type === 'request' && !m.card.open && <ArrowLink onClick={() => onDecide(data.crId)}>See in Decisions</ArrowLink>}
+              </div>
+            )}
+            {m.question?.decided && <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>Decision sent · {m.question.decided}</div>}
+            {m.question?.asked > 1 && <div style={{ marginTop: 4, fontSize: 11.5, ...muted }}>Asked {m.question.asked}× this round — deciding this one settles all of them</div>}
+            {m.question?.repeatOf && <div style={{ marginTop: 4, fontSize: 11.5, ...muted }}>Same as <button onClick={() => jump(m.question.repeatOf)} style={{ ...actBtn, fontSize: 11.5, textDecoration: 'underline' }}>an earlier message</button> — settled together with it</div>}
+            {m.hints?.length > 0 && (
+              <div style={{ marginTop: 6, display: 'grid', gap: 2, fontSize: 11.5, whiteSpace: 'normal' }}>
+                {m.hints.map((h, i) => (
+                  <div key={i} title={h.why || undefined} style={{ color: HINT_COLOR[h.type] || 'var(--text-secondary)' }}>
+                    <Sparkles size={11} style={{ verticalAlign: '-1px', marginRight: 4 }} />{h.text}
+                    {h.convs?.length > 0 && <span style={muted}>: {h.convs.map(c => c.bank).join(', ')}</span>}
+                  </div>
+                ))}
               </div>
             )}
             {(m.question?.open || (!m.question && m.id === autoTarget?.id)) && <div style={{ marginTop: 6, fontSize: 11.5, color: C.amber }}>Waiting for your reply</div>}
@@ -309,8 +343,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
             <Ticks m={m} onRetry={() => retry.mutate(m.id)} a2aHref={data.cflowId ? `${EXPLORE}/cert/${data.cflowId}?tab=a2a` : null} />
             {hover === m.id && (
               <span style={{ display: 'inline-flex', gap: 8 }}>
-                {canOperate && !m.agent && m.card?.type !== 'request' && <button onClick={() => startReply(m)} aria-label="Reply to this message" style={actBtn}><CornerUpLeft size={12} />Reply</button>}
-                {m.card?.type === 'request' && <span style={{ fontSize: 11, ...muted }}>Requests are answered by a decision in Negotiation</span>}
+                {canOperate && !m.agent && (m.card?.type !== 'request' || m.card.open) && <button onClick={() => startReply(m)} aria-label="Reply to this message" style={actBtn}><CornerUpLeft size={12} />Reply</button>}
                 <button onClick={() => navigator.clipboard?.writeText(m.text)} aria-label="Copy message text" style={actBtn}><Copy size={12} />Copy</button>
               </span>
             )}
@@ -425,9 +458,19 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
             </div>
           )}
 
+          {canDecide && (
+            <div style={{ display: 'flex', gap: 10, alignItems: 'center', flexWrap: 'wrap' }}>
+              <div role="radiogroup" aria-label="How this reply goes out" style={SEG_TRACK}>
+                {DECISIONS.filter(([k]) => !(mustDecide && k === 'reply')).map(([k, label]) => (
+                  <button key={k} role="radio" aria-checked={dec === k} onClick={() => setDecision(k)} style={segBtn(dec === k)}>{label}</button>
+                ))}
+              </div>
+              <span style={{ fontSize: 11.5, ...muted }}>{dec ? DECISION_NOTE[dec] : 'Choose how to settle this request'}</span>
+            </div>
+          )}
           <div style={{ display: 'flex', gap: 8, alignItems: 'flex-end' }}>
             <textarea ref={box} aria-label={`Message to ${data.bank}`} rows={2} value={text}
-              placeholder={answering?.question ? `Answer ${data.bank}’s question…` : answering ? `Reply to ${data.bank}…` : `Message ${data.bank}…`}
+              placeholder={dec === 'counter' ? `The terms you offer ${data.bank}…` : dec === 'reject' ? `Why ${data.bank}’s request cannot be accepted…` : dec === 'accept' ? `What ${data.bank} should know about the acceptance…` : answering?.question ? `Answer ${data.bank}’s question…` : answering ? `Reply to ${data.bank}…` : `Message ${data.bank}…`}
               onChange={e => { if (typing == null) setText(e.target.value) }}
               onKeyDown={(e) => {
                 if (typing != null) { e.preventDefault(); finishTyping(); return }
@@ -436,7 +479,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
                 if (e.key === 'Enter' && !e.shiftKey && !e.nativeEvent.isComposing) { e.preventDefault(); if (canSend) send.mutate() }
               }}
               style={{ flex: 1, padding: '9px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--bg-input)', color: 'var(--text-primary)', fontSize: 13, resize: 'vertical', fontFamily: 'inherit', lineHeight: 1.5, minHeight: 40 }} />
-            <Btn variant="primary" icon={Send} disabled={!canSend} onClick={() => send.mutate()}>Send</Btn>
+            <Btn variant="primary" icon={Send} disabled={!canSend} onClick={() => send.mutate()}>{!dec || dec === 'reply' ? 'Send' : `Send ${DECISIONS.find(([k]) => k === dec)[1].toLowerCase()}`}</Btn>
           </div>
           <div style={{ display: 'flex', gap: 10, alignItems: 'center', fontSize: 11, ...muted }}>
             <span>To</span>
@@ -451,6 +494,10 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
             <span style={{ marginLeft: 'auto' }}>Enter to send · Shift+Enter for a new line{typing != null ? ' · any key finishes typing' : ''}</span>
           </div>
           {send.error && <div style={{ fontSize: 12, color: 'var(--danger)' }}>{send.error.message}</div>}
+          {resolving && <ResolveBlockerDialog bank={data.bank} blocker={resolving.text}
+            onResolve={(reason) => decideRequest(data.crId, resolving.card.key, 'resolve', reason)}
+            onDone={() => { setResolving(null); qc.invalidateQueries({ queryKey: ['conv'] }); qc.invalidateQueries({ queryKey: ['ro'] }) }}
+            onClose={() => setResolving(null)} />}
           {sentTo && !send.error && <div role="status" style={{ fontSize: 12, color: C.green, display: 'inline-flex', gap: 4, alignItems: 'center' }}><Check size={12} />Sent to {KIND_LABEL[sentTo]}</div>}
         </div>
       )}

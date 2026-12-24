@@ -30,12 +30,14 @@ def db():
         A2AMessage, Blocker, ChangePartnerAssignment, CounterProposal, NegotiationCluster,
         NegotiationClusterMember, NegotiationMessage, NegotiationRoundState, NegotiationThread, PartnerAgent,
     )
+    from app.models.resolver_recommendation import ResolverRecommendation
     from app.models.user import User
 
     engine = create_engine("sqlite://")
     Base.metadata.create_all(engine, tables=[t.__table__ for t in (
         User, ChangeRequest, PartnerAgent, ChangePartnerAssignment, A2AMessage, Blocker, CounterProposal,
         NegotiationCluster, NegotiationClusterMember, NegotiationRoundState, NegotiationThread, NegotiationMessage,
+        ResolverRecommendation,
     )])
     s = sessionmaker(bind=engine, expire_on_commit=False)()
     s.add(User(id="u1", username="pat", email="pat@example.test", password_hash="!", role="product_owner",
@@ -118,7 +120,7 @@ def test_a_typed_message_answers_only_what_it_replies_to(db):
     assert cv.reply_plan(p, "negotiation", "q:general:c1") == {"kind": "general", "correlation_id": "c1"}
     assert cv.reply_plan(p, "negotiation", None) == {"kind": "general", "note": True}
     assert cv.reply_plan(p, "blocker", None) == {"kind": "blocker"}
-    with pytest.raises(cv.Refused, match="Decide requests in Negotiation"):
+    with pytest.raises(cv.Refused, match="Choose Accept, Counter-offer or Reject"):
         cv.reply_plan(p, "negotiation", "nm:nm-cp")
     with pytest.raises(cv.Refused):
         cv.reply_plan(p, "negotiation", "nm:gone")

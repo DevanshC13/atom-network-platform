@@ -115,6 +115,7 @@ const ro = (crId, path) => `/cert-console/rollouts/${enc(crId)}${path}`
 
 export const listRequests = (crId) => get(ro(crId, '/requests'))
 export const getKitOverview = (crId) => get(ro(crId, '/kit'))
+export const getDecisions = (crId) => get(ro(crId, '/decisions'))
 
 export async function closeRound(crId) {
   await post(ro(crId, '/close'))

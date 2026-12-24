@@ -38,6 +38,11 @@ def rollout_requests(change_id: str, db: DbDep, _: CurrentUser):
     return ro.requests_view(_negotiation(db, change_id))
 
 
+@router.get("/rollouts/{change_id}/decisions")
+def rollout_decisions(change_id: str, db: DbDep, _: CurrentUser):
+    return ro.tally(_negotiation(db, change_id))
+
+
 @router.get("/rollouts/{change_id}/kit")
 def rollout_kit(change_id: str, db: DbDep, _: CurrentUser):
     return ro.kit_overview(_negotiation(db, change_id))
@@ -124,6 +129,7 @@ class MessageBody(BaseModel):
     text: str
     channel: str = "negotiation"          # negotiation | blocker | certification
     replyTo: str | None = None
+    decision: str | None = None           # accept | counter | reject — decides the partner's ask replied to
 
 
 def _pair(db, user, conv_id: str):
@@ -143,14 +149,16 @@ def _pair(db, user, conv_id: str):
 
 @router.get("/conversations")
 def conversations(db: DbDep, user: CurrentUser, q: str = "", waiting: bool = False, kind: str = "", cr: str = "",
-                  ptype: str = "", sort: str = "waiting", page: int = 1, pageSize: int = Query(25, le=1000)):
+                  ptype: str = "", sort: str = "waiting", page: int = 1, pageSize: int = Query(25, le=1000),
+                  awaitingPartner: bool = False):
     from app.models.user import UserRole
     from app.services import cert_console_conv as cv
     visible = select(ChangeRequest.id)
     if user.role != UserRole.ADMIN:
         visible = visible.where(ChangeRequest.created_by == user.id)
     return cv.list_conversations(db, list(db.scalars(visible)), dict(
-        q=q, waiting=waiting, kind=kind, cr=cr, ptype=ptype, sort=sort, page=page, pageSize=pageSize))
+        q=q, waiting=waiting, kind=kind, cr=cr, ptype=ptype, sort=sort, page=page, pageSize=pageSize,
+        awaitingPartner=awaitingPartner))
 
 
 @router.get("/conversations/{conv_id}")
@@ -163,14 +171,22 @@ async def conversation_send(conv_id: str, body: MessageBody, db: DbDep, user: Cu
     """The single write path for chat the authority types to a partner.
 
     A reply to a partner question answers exactly that message; a message with no target is a note
-    that settles nothing (`cert_console_conv.send_to_bank`). Blocker messages are interim status notes
-    through the negotiation respond endpoint."""
+    that settles nothing (`cert_console_conv.send_to_bank`). With a decision it decides the partner's
+    ask instead (`cert_console_decide`). Blocker messages are interim status notes through the
+    negotiation respond endpoint."""
     from app.api import phase_c as pc
     from app.services import cert_console_conv as cv
+    from app.services import cert_console_decide as cd
     text = (body.text or "").strip()
     if not text:
         raise HTTPException(422, "Message is empty")
     p = _pair(db, user, conv_id)
+    if body.decision:
+        _workflow_role(user)
+        try:
+            return {**await cd.decide(db, p, body.replyTo, body.decision, text, user), "kind": "general"}
+        except cv.Refused as e:
+            raise HTTPException(409, str(e)) from None
     try:
         plan = cv.reply_plan(p, body.channel, body.replyTo)
     except cv.Refused as e:
@@ -207,8 +223,6 @@ async def conversation_suggestions(conv_id: str, db: DbDep, user: CurrentUser, m
     target = next((m for m in msgs if m["id"] == msgId), None)
     if target is None or target["from"] != "bank" or target.get("agent"):
         raise HTTPException(404, "No partner message with that id in this conversation")
-    if (target.get("card") or {}).get("type") == "request":
-        return {"notFound": False, "searched": "", "suggestions": []}   # decided in Negotiation, not answered
     before = cv.said(msgs[:msgs.index(target)])
     try:
         return await reply_suggester.suggest(

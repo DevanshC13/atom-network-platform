@@ -15,7 +15,7 @@
  * whole knowledge base (agents/negotiation.py today reads BRD+TSD cut to 3,000 chars + 6 RAG hits).
  */
 import { BANK_BY_ID, CR_BY_ID, CERT_BY_ID, CERTS, h01, partnerType } from '../previewMock'
-import { conversationIndex, conversationSeed, answerQuestion } from './rolloutApi'
+import { conversationIndex, conversationSeed, answerQuestion, decideRequest } from './rolloutApi'
 import { taskLabel } from '../glossary'
 import { ROLE_KEY } from '../role'
 import { threadMessages, certThreadIndex, sendReply, CERT_REPLY_DRAFT, a2aItems } from './previewApi'
@@ -82,7 +82,7 @@ function build(id) {
       if (!q.answer && q.draft) msgs.push({ id: `draft:${q.qi}`, from: 'authority', draft: true, by: 'Atom', kind: 'negotiation', task: 'ai_draft', text: q.draft, at: later(q.askedAt, 30), replyTo: `q:${q.qi}` })
       if (q.answer) fromAuthority({ id: `qa:${q.qi}`, kind: 'negotiation', task: 'clarification_response', by: q.answer.by, text: q.answer.text, at: q.answer.at, replyTo: `q:${q.qi}`, mine: true })
     })
-    if (seed.blocked) bankMsg({ id: 'blk', kind: 'blocker', task: 'blocker', text: seed.blocked, at: seed.blockedAt, card: { type: 'blocker', key: `blocker:${bankId}`, status: 'Open — resolve it in Negotiation', open: true } })
+    if (seed.blocked) bankMsg({ id: 'blk', kind: 'blocker', task: 'blocker', text: seed.blocked, at: seed.blockedAt, card: { type: 'blocker', key: `blocker:${bankId}`, status: 'Open', open: true } })
   }
   ;(cert || []).forEach((m, i) => {
     const mid = `c:${i}`
@@ -193,11 +193,15 @@ export function conversationIdFromCflow(cflowId) {
 }
 
 /** channel: negotiation | blocker | certification. A reply to a bank question is that question's answer. */
-export function sendMessage(id, { text, channel = 'negotiation', replyTo = null, by = 'You' }) {
+export function sendMessage(id, { text, channel = 'negotiation', replyTo = null, by = 'You', decision = null }) {
   const body = String(text || '').trim()
   if (!body) return fail('Message is empty')
   const [crId, bankId] = split(id)
   markSeen(id)
+  if (replyTo?.startsWith('req:')) {
+    if (!decision) return fail('Choose Accept, Counter-offer or Reject to settle this request')
+    return decideRequest(crId, replyTo.slice(4), decision === 'counter' ? 'modify' : decision, body, by)
+  }
   if (replyTo?.startsWith('q:')) return answerQuestion(crId, `question:${bankId}:${replyTo.slice(2)}`, body, by)
   if (channel === 'certification') {
     const cflowId = cflowOf(crId, bankId)

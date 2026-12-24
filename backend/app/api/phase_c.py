@@ -38,6 +38,7 @@ from app.services.a2a_client import send_task_to_partner  # certification sends 
 from app.services.partner_dispatch import notify_partner
 from app.services.negotiation_service import get_or_create_thread
 from app.services.cert_console_rollout import is_chat_shadow
+from app.services.negotiation_extended import originating_query_id
 from app.services.assignment_status import set_status
 from app.services.product_kit_query import latest_kit_doc
 from app.agents.negotiation import draft_negotiation_response
@@ -1291,7 +1292,6 @@ async def _send_counter_decision(partner: PartnerAgent, change_id: str, cp: Coun
     they see the counter decision in their chat thread. Async so
     callers (the accept/reject endpoints) can await directly inside
     the FastAPI request loop."""
-    from app.services.negotiation_extended import originating_query_id
     _decision_map = {"ACCEPT": "accepted", "REJECT": "rejected"}
     await notify_partner(
         partner.id,
@@ -1565,7 +1565,7 @@ async def counter_back_proposal(
             partner.id,
             A2ATaskType.CLARIFICATION_RESPONSE.value,
             {
-                "message_kind":         "COUNTER_PROPOSAL", "channel": "general",
+                "message_kind":         "COUNTER_PROPOSAL", "channel": "general", "query_id": originating_query_id(cp),
                 "in_response_to":       cp.counter_proposal_id,
                 "counter_proposal_id":  authority_cp_id,
                 "decision":             "COUNTER",

@@ -16,7 +16,7 @@ import { PagedTable } from '../common/PagedTable'
 import { Btn, Empty, Modal, Pill, Tabs } from '../common/ui'
 import { StatusDot, ArrowLink } from '../common/bits'
 import { C, fmtDay } from '../common/theme'
-import { EXPLORE, ROLLOUT, rolloutPath, communicatePath, addPartnersPath, messagesPath, needPath, negotiationPath } from './paths'
+import { EXPLORE, ROLLOUT, rolloutPath, communicatePath, addPartnersPath, messagesPath, needPath } from './paths'
 import { Segmented, SearchBox, MoreMenu, LinkBtn, RolloutLoadError } from './rolloutBits'
 import { NegotiationTab, KitTab } from './RolloutTabs'
 
@@ -83,7 +83,7 @@ export function RolloutIndex() {
         </select>
       </div>
       <PagedTable data={list.data} loading={list.isLoading} onPage={(page) => set({ ...keep, page })} rowKey="crId"
-        onRowClick={(r) => nav(r.need?.kind === 'questions' ? negotiationPath(r.crId) : r.need ? needPath(r) : rolloutPath(r.crId))}
+        onRowClick={(r) => nav(r.need ? needPath(r) : rolloutPath(r.crId))}
         emptyTitle="No change matches"
         columns={[
           { key: 'title', label: 'Change', render: r => r.need ? <b title={`Waiting on you: ${r.need.text}`}>{r.title}</b> : <span style={muted}>{r.title}</span> },

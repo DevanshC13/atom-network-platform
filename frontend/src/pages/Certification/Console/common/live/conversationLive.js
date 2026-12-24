@@ -32,9 +32,9 @@ export async function getConversation(id) {
   return { ...data, messages: data.messages.map(m => (m.agent ? { ...m, title: taskLabel(m.task) } : m)) }
 }
 
-/** A reply to a partner question answers it; anything else is a note. A reply to a request is refused (409). */
-export async function sendMessage(id, { text, channel = 'negotiation', replyTo = null }) {
-  const { data } = await api.post(`${base}/${enc(id)}/messages`, { text, channel, replyTo })
+/** A reply to a partner question answers it; anything else is a note. With `decision` (accept | counter | reject) it decides the bank's ask replied to. */
+export async function sendMessage(id, { text, channel = 'negotiation', replyTo = null, decision = null }) {
+  const { data } = await api.post(`${base}/${enc(id)}/messages`, { text, channel, replyTo, decision })
   markSeen(id)
   return data
 }

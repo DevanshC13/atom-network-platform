@@ -532,6 +532,35 @@ export function decideRequest(crId, key, verdict, note, by) {
   return wait({ ok: true })
 }
 
+/** The Decisions tab: a read-only tally (shape of the live /rollouts/{id}/decisions). Decisions are made in conversations. */
+export function getDecisions(crId) {
+  const r = rollout(crId)
+  if (!r) return fail('This change is not in the mock data.')
+  const open = r.stage === 'not_shipped' ? [] : requestItems(crId)
+  const decided = []
+  const waitingOnPartners = []
+  ;[...decisionsFor(crId).values()].filter(d => d.version === r.version).forEach(d => d.banks.forEach(id => {
+    const bank = { id, name: BANK_BY_ID[id]?.name || id, orgId: '' }
+    decided.push({ key: `${d.key}:${id}`, group: d.banks.length > 1 ? d.key : null, groupTopic: d.topic, bank, convId: `${crId}:${id}`,
+      topic: d.topic, verdict: d.verdict, note: d.note, by: 'You', at: d.sent[id] || d.at, fromChat: false, intoKit: d.verdict !== 'reject' })
+    if (d.verdict === 'modify' && responseOf(d, id) === 'waiting') waitingOnPartners.push({ key: `offer:${d.key}:${id}`, bank, convId: `${crId}:${id}`, terms: d.note || '', at: d.sent[id] || d.at, deadline: r.roundEndsAt })
+  }))
+  decided.sort((a, b) => b.at.localeCompare(a.at))
+  const groups = [...new Set(decided.filter(d => d.group).map(d => d.group))].map(g => {
+    const rows = decided.filter(d => d.group === g)
+    const verdicts = {}
+    rows.forEach(d => { verdicts[d.verdict] = (verdicts[d.verdict] || 0) + 1 })
+    return { key: g, topic: rows[0].groupTopic, verdicts, rows }
+  })
+  const auto = r.stage === 'not_shipped' ? [] : AUTO.slice(0, 2 + Math.floor(h01(`${crId}:auto`) * 4))
+    .map(([topic, how], i) => ({ key: `auto${i}`, topic, how, count: 1 + Math.floor(h01(`${crId}:auto${i}`) * 9) }))
+  return wait({
+    version: r.version, stage: r.stage,
+    counts: { waitingOnYou: open.reduce((n, x) => n + (x.count || 1), 0), waitingOnPartners: waitingOnPartners.length, decided: decided.length },
+    decided, waitingOnPartners, groups, auto, next: ['not_shipped', 'frozen'].includes(r.stage) ? [] : kitChanges(crId),
+  })
+}
+
 /** What the next version changes: accepted and counter-offered requests (per-bank exceptions are not kit changes). */
 function kitChanges(crId) {
   const r = rollout(crId)

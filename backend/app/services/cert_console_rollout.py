@@ -26,16 +26,19 @@ from sqlalchemy import select
 from sqlalchemy.orm import Session
 
 from app.models.change_request import ChangeRequest
+from app.models.user import User
 from app.models.phase_c import (
     ORIGINATOR_AUTHORITY, A2AMessage, Blocker, BlockerStatus, CounterProposal,
     CounterProposalStatus, NegotiationCluster, NegotiationClusterMember,
-    NegotiationRoundState, PartnerAgent,
+    NegotiationMessage, NegotiationRoundState, PartnerAgent,
 )
 
 _UNANSWERED = ("submitted", "working")
 _REACHED = ("delivered", "completed")
 # Dispositions the classifier settled on its own. ``escalated_to_pm`` is the opposite: a person decides.
 _AUTO = ("auto_accepted", "auto_rejected")
+_DECIDED = {"accepted": "accept", "rejected": "reject", "countered_back": "modify"}
+_PARTNER_ANSWER = {"open": "waiting", "accepted": "agreed", "rejected": "declined"}
 
 
 def _iso(d: datetime | None) -> str | None:
@@ -200,27 +203,54 @@ class Negotiation:
         return items + questions + blockers
 
     def decided(self) -> list[dict]:
-        out, seen = [], set()
-        for cp in self.cps:
-            if cp.status == CounterProposalStatus.OPEN or cp.originator == ORIGINATOR_AUTHORITY or not cp.resolved_at:
+        """One row per partner ask a person decided — from its conversation or its card — newest first.
+
+        Chat asks count once decided; a chat line that was only answered (``answered``) is not a decision."""
+        names = {u.id: (u.full_name or u.username) for u in self.db.scalars(select(User))}
+        # A chat copy is decided only when a decision was recorded on it. Before answering had its own
+        # status, a plain reply marked the copy accepted; those rows have no resolution entry.
+        shadows = [cp.id for cp in self.all_cps if is_chat_shadow(cp)]
+        resolved = set(self.db.scalars(select(NegotiationMessage.counter_proposal_id).where(
+            NegotiationMessage.event_kind == "resolution", NegotiationMessage.counter_proposal_id.in_(shadows))))             if shadows else set()
+        # The partner's answer to each counter-offer, by the ask it answered.
+        answer = {(cp.payload or {}).get("in_response_to"): _PARTNER_ANSWER.get(_sval(cp.status))
+                  for cp in self.all_cps if cp.originator == ORIGINATOR_AUTHORITY and isinstance(cp.payload, dict)}
+        out = []
+        for cp in self.all_cps:
+            if cp.originator == ORIGINATOR_AUTHORITY or _sval(cp.status) not in _DECIDED or not cp.resolved_at:
                 continue
-            if (cp.auto_disposition or "") in _AUTO:
+            if is_chat_shadow(cp) and cp.id not in resolved:
+                continue
+            if (cp.auto_disposition or "") in _AUTO and not is_chat_shadow(cp):
                 continue
             cl = self.cluster_of.get(cp.id)
-            if cl and cl in seen:
-                continue
-            seen.add(cl)
-            members = [x for x in self.cps if self.cluster_of.get(x.id) == cl] if cl else [cp]
             c = self.clusters.get(cl) if cl else None
+            verdict = _DECIDED[_sval(cp.status)]
+            partner_answer = answer.get(cp.counter_proposal_id) if verdict == "modify" else None
             out.append({
-                "key": f"cluster:{cl}" if cl else f"cp:{cp.partner_id}:{cp.id}",
-                "verdict": {"accepted": "accept", "rejected": "reject", "countered_back": "modify"}.get(
-                    _sval(cp.status), _sval(cp.status)),
-                "note": cp.resolution_text, "at": _iso(cp.resolved_at),
-                "topic": (c.topic_summary if c and c.topic_summary else None) or (cp.justification or "")[:160],
-                "count": len({m.partner_id for m in members}), "counter": False, "answers": None, "late": [],
+                "key": f"cp:{cp.partner_id}:{cp.id}", "group": f"cluster:{cl}" if cl else None,
+                "groupTopic": c.topic_summary if c else None,
+                "bank": self.partner(cp.partner_id), "convId": f"{self.cr.id}:{cp.partner_id}",
+                "topic": (cp.justification or "Request")[:160], "verdict": verdict, "note": cp.resolution_text,
+                "by": names.get(cp.resolved_by or "", "Authority"), "at": _iso(cp.resolved_at),
+                "fromChat": is_chat_shadow(cp), "partnerAnswer": partner_answer,
+                # Counter-offered terms count once the partner has not declined them.
+                "intoKit": verdict == "accept" or (verdict == "modify" and partner_answer != "declined"),
             })
         out.sort(key=lambda d: d["at"] or "", reverse=True)
+        return out
+
+    def waiting_on_partners(self) -> list[dict]:
+        """The authority's counter-offers a partner has not answered yet, soonest deadline first."""
+        out = []
+        for cp in self.all_cps:
+            if cp.originator != ORIGINATOR_AUTHORITY or cp.status != CounterProposalStatus.OPEN:
+                continue
+            rounds = [r.deadline_at for r in self.rounds if r.partner_id == cp.partner_id and r.status == "open"]
+            out.append({"key": f"offer:{cp.id}", "bank": self.partner(cp.partner_id),
+                        "convId": f"{self.cr.id}:{cp.partner_id}", "terms": cp.justification or "",
+                        "at": _iso(cp.created_at), "deadline": _iso(min(rounds)) if rounds else _iso(cp.valid_until)})
+        out.sort(key=lambda w: w["deadline"] or "~")
         return out
 
     def auto(self) -> list[dict]:
@@ -232,13 +262,43 @@ class Negotiation:
         } for cp in self.cps if (cp.auto_disposition or "") in _AUTO]
 
     def kit_changes(self) -> list[dict]:
-        """Accepted or counter-offered requests decided since the current version went out."""
+        """Accepted or counter-offered asks decided since the current version went out, one line per group."""
         last = max((m.created_at for m in self.ships_msgs if _kit_version(m.payload) == self.version), default=None)
         since = _iso(last)
-        return [{"key": d["key"], "banks": d["count"],
-                 "change": d["topic"] + (f" ({d['note']})" if d["verdict"] == "modify" and d["note"] else "")}
-                for d in self.decided() if d["verdict"] in ("accept", "modify")
-                and (since is None or (d["at"] and d["at"] > since))]
+        lines: dict[str, dict] = {}
+        for d in self.decided():
+            if not d["intoKit"] or (since is not None and not (d["at"] and d["at"] > since)):
+                continue
+            line = lines.setdefault(d["group"] or d["key"], {
+                "key": d["group"] or d["key"], "banks": 0,
+                "change": (d["groupTopic"] or d["topic"]) + (f" ({d['note']})" if d["verdict"] == "modify" and d["note"] else "")})
+            line["banks"] += 1
+        return list(lines.values())
+
+
+def tally(n: Negotiation) -> dict:
+    """The Decisions tab: a read-only account of the negotiation. Nothing here is actionable —
+    every answer and decision is made in the partner's conversation."""
+    stage = n.stage()
+    decided = n.decided()
+    groups: dict[str, dict] = {}
+    for d in decided:
+        if d["group"]:
+            g = groups.setdefault(d["group"], {"key": d["group"], "topic": d["groupTopic"] or d["topic"],
+                                               "verdicts": defaultdict(int), "rows": []})
+            g["verdicts"][d["verdict"]] += 1
+            g["rows"].append(d)
+    open_items = n.open_items()
+    waiting = n.waiting_on_partners()
+    return {
+        "version": n.version, "stage": stage,
+        "counts": {"waitingOnYou": sum(x["count"] for x in open_items), "waitingOnPartners": len(waiting),
+                   "decided": len(decided)},
+        "decided": decided, "waitingOnPartners": waiting,
+        "groups": [{**g, "verdicts": dict(g["verdicts"])} for g in groups.values() if len(g["rows"]) > 1],
+        "auto": [] if stage == "not_shipped" else n.auto(),
+        "next": [] if stage in ("not_shipped", "frozen") else n.kit_changes(),
+    }
 
 
 def requests_view(n: Negotiation) -> dict:
