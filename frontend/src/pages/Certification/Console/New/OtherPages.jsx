@@ -14,7 +14,7 @@ import { CaseAbout } from '../common/CaseEvidence'
 import ActivityFeed from '../common/ActivityFeed'
 import { BankName, BankAvatar, StatusPill } from '../common/bits'
 import { Empty, Input, SearchInput, Select, IconBtn } from '../common/ui'
-import { TEST_CASES, p, useXp, negotiationPath, useEntityLabels } from './paths'
+import { TEST_CASES, p, useXp, negotiationPath, rolloutPath, useEntityLabels } from './paths'
 import EntityCombobox from '../common/EntityCombobox'
 import { Segmented } from './rolloutBits'
 import { useDialogFocus } from '../common/useDialogFocus'
@@ -40,7 +40,7 @@ export function MessagesPage() {
       <div style={{ display: 'flex', flexDirection: 'column', gap: 8, minHeight: 0 }}>
         <SearchInput label="Search conversations" placeholder="Bank, org id or change" value={s.mq || ''} onChange={v => set({ ...keep, mq: v })} width="100%" />
         <div style={{ display: 'flex', gap: 6, alignItems: 'center', flexWrap: 'wrap' }}>
-          <Segmented label="Show" value={s.mw === '1' ? '1' : ''} onChange={(v) => set({ ...keep, mw: v })} options={[['', 'All'], ['1', 'Waiting on you'], ['p', 'Waiting on partner']]} />
+          <Segmented label="Show" value={['1', 'p'].includes(s.mw) ? s.mw : ''} onChange={(v) => set({ ...keep, mw: v })} options={[['', 'All'], ['1', 'Waiting on you'], ['p', 'Waiting on partner']]} />
           <Select aria-label="Channel" value={s.mk || ''} onChange={e => set({ ...keep, mk: e.target.value })} style={{ width: 'auto', flex: 1, minWidth: 120 }}
             options={[{ value: '', label: 'Any channel' }, { value: 'negotiation', label: 'Negotiation' }, { value: 'blocker', label: 'Blockers' }, { value: 'certification', label: 'Certification' }, { value: 'a2a', label: 'Has agent messages' }]} />
           <Select aria-label="Partner type" value={s.mt || ''} onChange={e => set({ ...keep, mt: e.target.value })} style={{ width: 'auto' }}
@@ -52,7 +52,8 @@ export function MessagesPage() {
             options={[{ value: 'waiting', label: 'Waiting first' }, { value: 'deadline', label: 'Round closing soonest' }, { value: 'newest', label: 'Newest' }, { value: 'oldest', label: 'Oldest' }, { value: 'bank', label: 'Bank A–Z' }]} />
         </div>
         {anyFilter && <button className="pv-link" onClick={() => set({ c: id, mq: '', mw: '', mk: '', mcr: '', ms: '', mt: '' })} style={{ alignSelf: 'flex-start', border: 'none', background: 'none', padding: 0, fontSize: 12, cursor: 'pointer' }}>Clear filters</button>}
-        <ConversationList f={f} selected={id} onOpen={(row) => set({ ...keep, c: row.id }, { push: true })} />
+        <ConversationList f={f} selected={id} pinned={d} openFirst={s.mw === '1' && !!s.mcr}
+          onOpen={(row, o) => set({ ...keep, c: row.id }, { push: !o?.replace })} />
       </div>
       <div style={{ ...panel, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
         {!id ? <div style={{ margin: 'auto' }}><Empty bare title="Pick a conversation">Everything you and a bank have said about one change — negotiation, blockers, certification and the agent-to-agent (A2A) messages — in one place.{!LIVE && ' Atom suggests replies from the change’s kit, its BRD, the decisions made so far and the whole knowledge base.'}</Empty></div>
@@ -64,7 +65,7 @@ export function MessagesPage() {
               <span style={{ display: 'grid', gap: 1 }}><BankName name={d.bank} orgId={d.orgId} /><span style={{ fontSize: 12, color: 'var(--text-muted)' }}>{d.crTitle}</span></span>
               {d.status && <StatusPill status={d.status} />}
               <span style={{ marginLeft: 'auto', display: 'inline-flex', gap: 14, fontSize: 12 }}>
-                <Link to={negotiationPath(d.crId)} style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}><Send size={13} />Partner rollout</Link>
+                <Link to={rolloutPath(d.crId)} style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}><Send size={13} />Partner rollout</Link>
                 {d.cflowId && <Link to={xp(p.cert(d.cflowId))} style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}><FolderTree size={13} />Open in Explorer</Link>}
               </span>
             </div>

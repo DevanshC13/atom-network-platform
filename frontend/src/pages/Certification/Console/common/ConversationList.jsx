@@ -7,7 +7,7 @@
  * rows still waiting on you say why. Filters (search, waiting, channel, change, sort) come from the page;
  * banks keep the order of their first conversation under the chosen sort.
  */
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { ChevronRight } from 'lucide-react'
 import { listConversations, KIND_LABEL } from './conversationApi'
@@ -67,7 +67,12 @@ function left(iso) {
 }
 const Dot = ({ label }) => <span aria-label={label} title={label} style={{ width: 7, height: 7, borderRadius: '50%', background: 'var(--accent)', flexShrink: 0, alignSelf: 'center' }} />
 
-export default function ConversationList({ f = {}, selected, onOpen, pageSize = 25 }) {
+/**
+ * `pinned` is the open conversation's detail: when the filters hide it, it stays at the top of the
+ * list so the list always shows what is open. `openFirst` opens the first row when nothing is open
+ * (a link to "the change's waiting messages" lands on one, not on an empty pane).
+ */
+export default function ConversationList({ f = {}, selected, onOpen, pageSize = 25, pinned, openFirst }) {
   const sig = JSON.stringify(f)
   const { who } = useRole()
   const [page, setPage] = useState(1)
@@ -76,6 +81,8 @@ export default function ConversationList({ f = {}, selected, onOpen, pageSize = 
   const [jumped, setJumped] = useState(null)          // "<selected>|<page>" last brought into view
   if (sig !== lastSig) { setLastSig(sig); setPage(1) }
   const { data } = useQuery({ queryKey: ['conv', 'list', sig, 'tree'], queryFn: () => listAll(f), placeholderData: (p) => p, refetchInterval: 15_000 })
+  const first = openFirst && !selected ? data?.items?.[0] : null
+  useEffect(() => { if (first) onOpen(first, { replace: true }) }, [first, onOpen])
   if (!data) return <span className="skeleton" style={{ width: '50%', height: 14 }} />
   const n = (v) => v.toLocaleString('en-US')
   const filtered = data.total !== data.all
@@ -95,6 +102,18 @@ export default function ConversationList({ f = {}, selected, onOpen, pageSize = 
       <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>
         <b style={{ color: 'var(--text-primary)' }}>{n(data.waiting)} waiting on you</b>{data.awaitingPartner > 0 && <> · {n(data.awaitingPartner)} waiting on partners</>} · {n(groups.length)} bank{groups.length === 1 ? '' : 's'} · {n(data.all)} conversations{filtered && <> · showing {n(data.total)}</>}
       </div>
+      {selected && !selectedBank && pinned?.id === selected && (
+        <div aria-label="Open conversation" style={{ border: '1px solid var(--border)', borderRadius: 10, background: 'var(--accent-subtle)' }}>
+          <div aria-current="true" style={{ ...row, padding: '8px 12px', cursor: 'default' }}>
+            <BankAvatar orgId={pinned.orgId} name={pinned.bank} size={30} />
+            <span style={{ display: 'grid', gap: 2, minWidth: 0, flex: 1 }}>
+              <span style={{ fontSize: 12.5, fontWeight: 600, ...ellipsis }}>{pinned.bank}</span>
+              <span style={{ fontSize: 12, color: 'var(--text-secondary)', ...ellipsis }}>{pinned.crTitle}</span>
+              <span style={{ fontSize: 11, color: 'var(--text-muted)' }}>Open now · not in this list's filters</span>
+            </span>
+          </div>
+        </div>
+      )}
       {!groups.length ? <Empty title="No conversations">{filtered ? 'Nothing matches these filters.' : 'Banks write here once they have the kit.'}</Empty> : (
       <div aria-label="Conversations by bank" style={{ flex: 1, minHeight: 0, overflowY: 'auto', border: '1px solid var(--border)', borderRadius: 10 }}>
         {shown.map(g => {
