@@ -22,6 +22,11 @@ import { NegotiationTab, KitTab } from './RolloutTabs'
 
 const n = (v) => Number(v || 0).toLocaleString('en-US')
 const plural = (k, w) => `${n(k)} ${w}${k === 1 ? '' : 's'}`
+// A partner's open items by kind: a chat message is not a request; the rest are blockers.
+const openLabel = (x) => {
+  const asks = x.requests?.length || 0; const msgs = x.questions?.length || 0; const rest = x.openRequests - asks - msgs
+  return [asks && plural(asks, 'request'), msgs && plural(msgs, 'message'), rest > 0 && plural(rest, 'blocker')].filter(Boolean).join(' · ')
+}
 const muted = { color: 'var(--text-muted)' }
 const select = { padding: '6px 8px', fontSize: 12, borderRadius: 6, border: '1px solid var(--border)', background: 'var(--bg-input)', color: 'var(--text-primary)' }
 
@@ -219,7 +224,7 @@ function PartnersTab({ r, s, set, onRefresh }) {
           { key: 'name', label: 'Partner', render: x => <span><b>{x.name}</b> <span style={{ ...muted, fontSize: 11 }}><span className="id-mono">{x.orgId}</span> · {PARTNER_TYPE[x.type]}</span></span> },
           { key: 'status', label: 'Status', width: 230, render: partnerStatus },
           { key: 'version', label: 'Version', width: 170, render: x => versionCell(x, r) },
-          { key: 'open', label: 'Open items', width: 110, render: x => x.blocked ? <Pill color={C.red} title={x.blocked}>Blocked</Pill> : x.openRequests ? `${x.openRequests} request${x.openRequests === 1 ? '' : 's'}` : <span style={muted}>—</span> },
+          { key: 'open', label: 'Open items', width: 110, render: x => x.blocked ? <Pill color={C.red} title={x.blocked}>Blocked</Pill> : x.openRequests ? openLabel(x) : <span style={muted}>—</span> },
           { key: 'menu', label: '', width: 44, render: x => <MoreMenu label={`Actions for ${x.name}`} size={24} items={[
             { label: 'Open conversation', onClick: () => openThread(x) },
             { label: 'Remove from this change', danger: true, onClick: () => setToRemove(x), hidden: x.status !== 'assigned' },

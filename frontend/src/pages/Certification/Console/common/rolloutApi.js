@@ -9,7 +9,8 @@ import { pick } from './source'
 export * from './mock/rolloutApi'
 const src = pick(mock, live)
 
-// Index, header and Partners tab (composed from existing reads), round, rules, send kit.
+// Index, header, Partners tab and Dashboard needs, round, rules, send kit.
+export const rolloutNeeds = src('rolloutNeeds')
 export const listRollouts = src('listRollouts')
 export const getRollout = src('getRollout')
 export const listRolloutPartners = src('listRolloutPartners')

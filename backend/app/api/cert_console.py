@@ -33,6 +33,103 @@ def _workflow_role(user) -> None:
         raise HTTPException(403, "Only a product manager, product owner or admin can decide requests")
 
 
+def _visible(db, user) -> list[str] | None:
+    """The changes a caller's rollout overview covers: every change for an admin, else their own."""
+    from app.models.user import UserRole
+    if user.role == UserRole.ADMIN:
+        return None
+    return list(db.scalars(select(ChangeRequest.id).where(ChangeRequest.created_by == user.id)))
+
+
+def _rollout(db, change_id: str):
+    from app.services import cert_console_partners as rp
+    cr = db.get(ChangeRequest, change_id)
+    if not cr:
+        raise HTTPException(404, "Change request not found")
+    return rp.Rollout(db, cr, rp.Partners(db))
+
+
+# Declared before /rollouts/{change_id} so "needs" is not read as a change id.
+@router.get("/rollouts")
+def list_rollouts(db: DbDep, user: CurrentUser, q: str = "", stage: str = "", needs: str = "",
+                  page: int = 1, pageSize: int = Query(20, le=100)):
+    from app.services import cert_console_partners as rp
+    return rp.list_rollouts(db, _visible(db, user), dict(q=q, stage=stage, needs=needs, page=page, pageSize=pageSize))
+
+
+@router.get("/rollouts/needs")
+def rollout_needs(db: DbDep, user: CurrentUser, cr: str = ""):
+    from app.services import cert_console_partners as rp
+    return rp.rollout_needs(db, _visible(db, user), cr)
+
+
+@router.get("/rollouts/{change_id}")
+def get_rollout(change_id: str, db: DbDep, _: CurrentUser):
+    return _rollout(db, change_id).summary()
+
+
+@router.get("/rollouts/{change_id}/partners")
+def rollout_partners(change_id: str, db: DbDep, _: CurrentUser, q: str = "", status: str = "",
+                     page: int = 1, pageSize: int = Query(20, le=100)):
+    from app.services import cert_console_partners as rp
+    return rp.partners_page(_rollout(db, change_id), dict(q=q, status=status, page=page, pageSize=pageSize))
+
+
+@router.get("/rollouts/{change_id}/manifest")
+def rollout_manifest(change_id: str, db: DbDep, user: CurrentUser, version: int | None = None):
+    """The ship manifest (existing endpoint, same checks) plus the version context the send wizard shows."""
+    from app.api.change_requests import get_ship_manifest
+    from app.services import cert_console_partners as rp
+    r = _rollout(db, change_id)
+    m = get_ship_manifest(change_id, db, user)
+    v = version or r.version
+    return {"version": v, "latest": r.version, "items": m["items"], "whatChanged": rp.what_changed(r, v),
+            "evalPassed": None}
+
+
+class DirectoryQuery(BaseModel):
+    q: str = ""
+    type: str = ""
+    show: str = "new"
+    version: int | None = None
+    ids: list[str] = []
+    tokens: list[str] = []   # mode=resolve: pasted org ids / names
+    page: int = 1
+    pageSize: int = 20
+    group: str = ""
+
+
+@router.post("/rollouts/{change_id}/directory")
+def rollout_directory(change_id: str, body: DirectoryQuery, db: DbDep, user: CurrentUser,
+                      mode: str = Query("page", pattern="^(page|ids|counts|picked|resolve|summary)$")):
+    """Communicate › Who: the partner master as seen from this change. POST because a selection
+    can be long. Only the roles that may send a kit see it."""
+    from app.services import cert_console_partners as rp
+    _workflow_role(user)
+    cr = db.get(ChangeRequest, change_id)
+    if not cr:
+        raise HTTPException(404, "Change request not found")
+    partners = rp.Partners(db)
+    f = body.model_dump()
+    if mode == "resolve":
+        return rp.resolve_list(db, cr, partners, body.tokens)
+    if mode == "summary":
+        return rp.selection_summary(db, cr, partners, body.ids, body.version)
+    if mode == "counts":
+        return {k: len(rp.directory(db, cr, partners, {**f, "show": k})) for k in ("new", "behind", "assigned", "all")}
+    if mode == "picked":
+        rows = rp.directory(db, cr, partners, {**f, "show": "selected"})
+        order = {pid: i for i, pid in enumerate(reversed(body.ids))}
+        rows.sort(key=lambda x: order.get(x["id"], 0))
+        if body.group:
+            rows = [x for x in rows if (body.group == "new") == (not x["assigned"] and not x["withdrawn"])]
+        return rp.page_of(rows, body.page, body.pageSize)
+    rows = rp.directory(db, cr, partners, f)
+    if mode == "ids":
+        return [x["id"] for x in rows if not x["withdrawn"]]
+    return rp.page_of(rows, body.page, body.pageSize)
+
+
 @router.get("/rollouts/{change_id}/requests")
 def rollout_requests(change_id: str, db: DbDep, _: CurrentUser):
     return ro.requests_view(_negotiation(db, change_id))
