@@ -151,6 +151,8 @@ function WhatStep({ m, version, latest, cloned, onVersion, items, setItems, avai
         <LinkBtn style={{ marginLeft: 'auto' }} onClick={() => setItems(new Set(all ? [] : available))}>{all ? 'Clear all' : 'Select all'}</LinkBtn>
       </div>
       {m.whatChanged && <div style={{ fontSize: 12 }}><span style={muted}>What changed: </span>{m.whatChanged}</div>}
+      {m.unavailable && <div role="alert" style={{ fontSize: 12, color: C.amber }}>{m.unavailable}</div>}
+      {!m.unavailable && version < latest && <div style={{ fontSize: 12, ...muted }}>An earlier version goes out exactly as it was sent. Only what it carried can be picked.</div>}
       {cloned && <ClonedNote version={version} />}
       {m.evalPassed === false && <div style={{ fontSize: 12, color: C.amber }}>The kit’s quality check has not passed. You can still send it.</div>}
       {groups.map(([g, list]) => (
@@ -164,7 +166,7 @@ function WhatStep({ m, version, latest, cloned, onVersion, items, setItems, avai
                   <input type="checkbox" disabled={missing} checked={items.has(it.doc_type)} onChange={() => toggle(it.doc_type)} />
                   <span style={{ color: missing ? 'var(--text-muted)' : undefined }}>{kitDocLabel(it.doc_type)}</span>
                   <span style={{ marginLeft: 'auto', fontSize: 12, ...muted }}>
-                    {missing ? <>Missing · <Link to={`/product-kit/${crId}`} onClick={e => e.stopPropagation()}>upload</Link></> : it.override ? 'Uploaded file' : `Generated v${it.generated.version}`}
+                    {missing ? <>Missing · <Link to={`/product-kit/${crId}`} onClick={e => e.stopPropagation()}>upload</Link></> : it.asSent ? `As sent in v${version}` : it.override ? 'Uploaded file' : `Generated v${it.generated.version}`}
                   </span>
                 </label>
               )
@@ -366,7 +368,7 @@ function SendStep({ crId, version, m, cloned, items, sel, sum, remove, onEdit })
               {l.map(i => (
                 <div key={i.doc_type} style={{ display: 'flex', gap: 8, padding: '3px 0', fontSize: 12 }}>
                   <span style={{ flex: 1 }}>{kitDocLabel(i.doc_type)}</span>
-                  <span style={muted}>{i.override ? 'Uploaded' : `Generated v${i.generated.version}`} · {formatKB(sizeOf(i))}</span>
+                  <span style={muted}>{i.asSent ? `As sent in v${version}` : i.override ? 'Uploaded' : `Generated v${i.generated.version}`} · {formatKB(sizeOf(i))}</span>
                 </div>
               ))}
             </div>

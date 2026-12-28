@@ -98,8 +98,8 @@ export async function startShip(crId, { partnerIds, version, docTypes }) {
   const v = Number(version) || r.version
   let res
   if (v > r.version) {
-    // A new version goes to every partner on the change (new-version-and-ship has no partner filter).
-    res = await post(`/changes/${enc(crId)}/negotiate/new-version-and-ship`)
+    // Creates the version and sends it to the chosen partners and items only; the rest stay on their version.
+    res = await post(`/changes/${enc(crId)}/negotiate/new-version-and-ship`, { partner_ids: partnerIds, include_doc_types: docTypes })
   } else {
     res = await post(`/changes/${enc(crId)}/phase-c/ship-kit`, { partner_ids: partnerIds, negotiation_version: v, include_doc_types: docTypes })
   }
@@ -108,7 +108,7 @@ export async function startShip(crId, { partnerIds, version, docTypes }) {
     .map(x => ({ partnerId: x.partner_id, name: x.partner_name, orgId: '', status: 'failed', reason: failReason(x) }))
   // ship-kit leaves a missing or inactive partner out of `results` (counted only in partners_skipped).
   const got = new Set(results.map(x => x.partner_id))
-  const skipped = v <= r.version ? partnerIds.filter(pid => !got.has(pid)) : []
+  const skipped = partnerIds.filter(pid => !got.has(pid))
   skipped.forEach(pid => failed.push({ partnerId: pid, name: `Partner ${pid.slice(0, 8)}`, orgId: '', status: 'failed', reason: 'Partner not active, skipped' }))
   const total = results.length + skipped.length
   const id = `ship-${++jobSeq}`

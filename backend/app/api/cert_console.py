@@ -80,11 +80,21 @@ def rollout_manifest(change_id: str, db: DbDep, user: CurrentUser, version: int 
     """The ship manifest (existing endpoint, same checks) plus the version context the send wizard shows."""
     from app.api.change_requests import get_ship_manifest
     from app.services import cert_console_partners as rp
+    from app.services.change_dispatch import published_envelope
     r = _rollout(db, change_id)
-    m = get_ship_manifest(change_id, db, user)
     v = version or r.version
-    return {"version": v, "latest": r.version, "items": m["items"], "whatChanged": rp.what_changed(r, v),
-            "evalPassed": None}
+    out = {"version": v, "latest": r.version, "whatChanged": rp.what_changed(r, v), "evalPassed": None,
+           "unavailable": None}
+    if v >= r.version:
+        return {**out, "items": get_ship_manifest(change_id, db, user)["items"]}
+    # An earlier version is resent exactly as it went out, so only what it carried can be picked.
+    env = published_envelope(change_id, v, db)
+    if env is None:
+        return {**out, "items": [], "unavailable": f"No copy of v{v} as it was sent was kept, so it cannot be "
+                                                 f"sent again. Send v{r.version} instead."}
+    return {**out, "items": [{"doc_type": d.get("doc_type"), "generated": {"version": d.get("version") or 1},
+                              "override": None, "asSent": True, "size_bytes": len(str(d.get("content") or ""))}
+                             for d in env.get("documents", []) if d.get("doc_type")]}
 
 
 class DirectoryQuery(BaseModel):

@@ -820,8 +820,17 @@ async def advance_round(change_id: str, db: DbDep, current_user: CurrentUser):
     }
 
 
+class NewVersionShipRequest(BaseModel):
+    # Who gets the new version and which items go out. None = every partner on the change and
+    # every item (the original behaviour, kept for callers that send no body). Partners left
+    # out stay on their version until it is sent to them through ship-kit.
+    partner_ids: list[str] | None = None
+    include_doc_types: list[str] | None = None
+
+
 @router.post("/changes/{change_id}/negotiate/new-version-and-ship")
-async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentUser):
+async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentUser,
+                               body: NewVersionShipRequest | None = None):
     """Publish a new kit version and ship it to partners.
 
     Bumps negotiation_version, clones the latest kit docs as new versions tagged
@@ -894,11 +903,14 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
     assignments = db.query(ChangePartnerAssignment).filter(
         ChangePartnerAssignment.change_request_id == change_id
     ).all()
-    dispatch = await dispatch_kit_to_partners(
-        cr, envelope, assignments, db,
-        current_user.id if hasattr(current_user, "id") else None,
-        mode="revision",
-    )
+    user_id = current_user.id if hasattr(current_user, "id") else None
+    if body is not None and body.include_doc_types is not None:
+        keep = set(body.include_doc_types)
+        envelope = {**envelope, "documents": [d for d in envelope.get("documents", []) if d.get("doc_type") in keep]}
+    if body is None or body.partner_ids is None:
+        dispatch = await dispatch_kit_to_partners(cr, envelope, assignments, db, user_id, mode="revision")
+    else:
+        dispatch = await _ship_new_version_to(cr, envelope, assignments, body.partner_ids, db, user_id)
 
     # Fan the round_closed(superseded_by_version) notices AFTER dispatch so the
     # partner receives them alongside the new change_communication — the pair
@@ -913,6 +925,35 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
         "change_summary": change_summary,
         **dispatch,
     }
+
+
+async def _ship_new_version_to(cr, envelope, assignments, partner_ids, db, user_id) -> dict:
+    """Send a new version to the chosen partners only. A partner already on the change gets it as
+    a revision; a partner not on it yet is assigned and gets it as its first kit."""
+    from app.models.phase_c import AssignmentStatus, ChangePartnerAssignment, PartnerStatus
+    from app.services.change_dispatch import dispatch_kit_to_partners
+
+    on = {a.partner_id: a for a in assignments}
+    fresh, skipped = [], 0
+    for pid in dict.fromkeys(partner_ids):
+        if pid in on:
+            continue
+        partner = db.get(PartnerAgent, pid)
+        if partner is None or partner.status != PartnerStatus.ACTIVE:
+            skipped += 1
+            continue
+        a = ChangePartnerAssignment(id=generate_uuid(), change_request_id=cr.id, partner_id=pid,
+                                    status=AssignmentStatus.ASSIGNED)
+        db.add(a)
+        fresh.append(a)
+    db.commit()
+    out = {"partners_notified": 0, "partners_failed": 0, "partners_skipped": skipped, "results": []}
+    for group, mode in (([on[p] for p in dict.fromkeys(partner_ids) if p in on], "revision"), (fresh, "initial")):
+        if group:
+            d = await dispatch_kit_to_partners(cr, envelope, group, db, user_id, mode=mode)
+            for k in out:
+                out[k] += d[k]
+    return out
 
 
 @router.get("/changes/{change_id}/negotiate/round-close-summary")

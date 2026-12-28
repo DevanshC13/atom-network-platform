@@ -395,8 +395,7 @@ async def ship_kit(change_id: str, body: ShipKitRequest, db: DbDep, user: Curren
     currently lives only on communicate_change. Decide whether ship-kit should
     also preflight the gate before dispatching to selected partners.
     """
-    from app.models.kit_publication import KitPublication
-    from app.services.change_dispatch import build_kit_envelope, snapshot_publication
+    from app.services.change_dispatch import build_kit_envelope, published_envelope, record_shipped_documents
 
     cr = db.get(ChangeRequest, change_id)
     if not cr:
@@ -422,32 +421,18 @@ async def ship_kit(change_id: str, body: ShipKitRequest, db: DbDep, user: Curren
 
     include_doc_types = set(body.include_doc_types) if body.include_doc_types else None
 
-    # Resolve the envelope for the requested (existing) version.
-    pub = db.scalars(
-        select(KitPublication).where(
-            KitPublication.change_request_id == change_id,
-            KitPublication.negotiation_version == version,
-        )
-    ).first()
-    if pub is not None and include_doc_types is None:
-        product_kit = pub.envelope
-    elif version == current_version:
-        # Fresh build. When include_doc_types is set we ALWAYS take this path
-        # (even if a snapshot exists) so the user's item selection actually
-        # takes effect — the older snapshot has already been sent verbatim.
-        product_kit = build_kit_envelope(
-            cr, db,
-            change_summary=plan_summary,
-            include_doc_types=include_doc_types,
-        )
-        if include_doc_types is None:
-            snapshot_publication(
-                cr, product_kit, db,
-                revision_reason=(plan_summary[:480] if plan_summary else None),
-                published_by=user.id if hasattr(user, "id") else None,
-            )
+    # An earlier version goes out exactly as it was sent (its publication, narrowed to the
+    # selected items); the current version is built fresh when items are selected, so the
+    # selection takes effect, and every item sent is kept in its publication.
+    pub = published_envelope(change_id, version, db, include_doc_types)
+    if version != current_version or (pub is not None and include_doc_types is None):
+        if pub is None:
+            raise HTTPException(status_code=404, detail=f"No copy of v{version} as sent was kept — send the current version")
+        product_kit = pub
     else:
-        raise HTTPException(status_code=404, detail=f"Version v{version} was never published — nothing to ship")
+        product_kit = build_kit_envelope(cr, db, change_summary=plan_summary, include_doc_types=include_doc_types)
+        record_shipped_documents(cr, product_kit, db, revision_reason=(plan_summary[:480] if plan_summary else None),
+                                 published_by=user.id if hasattr(user, "id") else None)
 
     results, skipped = [], []
     for pid in body.partner_ids:

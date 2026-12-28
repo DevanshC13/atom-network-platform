@@ -650,6 +650,37 @@ def snapshot_publication(
     return row
 
 
+def record_shipped_documents(cr: ChangeRequest, envelope: dict, db: Session, *,
+                             revision_reason: str | None = None, published_by: str | None = None) -> KitPublication:
+    """Keep the current version's publication as everything ever sent under it.
+
+    A send of selected items used to skip the snapshot, so a version that only ever went out
+    item by item had no copy and could not be resent once a newer version existed. The items
+    sent are merged into the version's publication (a resent doc_type replaces its earlier copy)."""
+    nv = getattr(cr, "negotiation_version", 1) or 1
+    row = db.scalars(select(KitPublication).where(
+        KitPublication.change_request_id == cr.id, KitPublication.negotiation_version == nv)).first()
+    if row is not None and isinstance(row.envelope, dict):
+        sent = {d["doc_type"]: d for d in envelope.get("documents", [])}
+        kept = [d for d in row.envelope.get("documents", []) if d.get("doc_type") not in sent]
+        envelope = {**row.envelope, **envelope, "documents": kept + list(sent.values())}
+    return snapshot_publication(cr, envelope, db, revision_reason=revision_reason, published_by=published_by)
+
+
+def published_envelope(change_id: str, version: int, db: Session,
+                       include_doc_types: set[str] | None = None) -> dict | None:
+    """The kit as it went out under ``version`` (None if no copy was kept), narrowed to
+    ``include_doc_types`` when given."""
+    row = db.scalars(select(KitPublication).where(
+        KitPublication.change_request_id == change_id, KitPublication.negotiation_version == version)).first()
+    if row is None or not isinstance(row.envelope, dict):
+        return None
+    if include_doc_types is None:
+        return row.envelope
+    return {**row.envelope, "documents": [d for d in row.envelope.get("documents", [])
+                                          if d.get("doc_type") in include_doc_types]}
+
+
 def _partner_inline_limit(partner: PartnerAgent) -> int:
     """Per-partner cap (bytes) on a single inline attachment's base64/wire size.
     Falls back to the global default; 0 = no limit (inline everything)."""
