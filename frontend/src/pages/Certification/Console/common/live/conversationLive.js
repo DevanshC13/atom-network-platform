@@ -54,3 +54,6 @@ export async function suggestReplies(id, msgId, n = 0) {
   const { data } = await api.get(`${base}/${enc(id)}/suggestions`, { params: { msgId, n } })
   return data
 }
+
+/** The old ?t=<certification id> links: a live certification id is its conversation id. */
+export const conversationIdFromCflow = (id) => id || null

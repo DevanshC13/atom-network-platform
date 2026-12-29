@@ -6,6 +6,8 @@ to the existing endpoint for its kind, so there is one write path per action.
 """
 from __future__ import annotations
 
+from typing import Literal
+
 from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select
@@ -225,6 +227,195 @@ def rollout_remove_partner(change_id: str, partner_id: str, db: DbDep, user: Cur
         raise HTTPException(409, "Only partners that have not received the kit can be removed.")
     pc.remove_partner_assignment(change_id, partner_id, db, user)
     return {"ok": True}
+
+
+# ── Certifications: /certs/{change_id}:{partner_id} ────────────────────────
+# Same id as a conversation, so each route applies the creator-or-admin rule itself.
+
+def _now():
+    from datetime import datetime, timezone
+    return datetime.now(timezone.utc)
+
+
+def _flt(**kw) -> dict:
+    return {k: v for k, v in kw.items() if v not in (None, "", False)}
+
+
+def _cert(db, user, cid: str):
+    from app.core.change_access import is_creator_or_admin
+    from app.services import cert_console_certs as cc
+    change_id, partner_id = cc.split_cert_id(cid)
+    cr = db.get(ChangeRequest, change_id)
+    if cr is None or not partner_id:
+        raise HTTPException(404, "Certification not found")
+    if not is_creator_or_admin(user, cr):
+        raise HTTPException(403, "Not authorised for this change request")
+    facts = cc.load_facts(db, None, change_id=change_id, partner_id=partner_id)
+    if not facts:
+        raise HTTPException(404, "Certification not found")
+    return facts[0]
+
+
+@router.get("/certs")
+def list_certs(db: DbDep, user: CurrentUser, q: str = "", cr: str = "", bank: str = "", status: str = "",
+               stage: str = "", lane: str = "", flag: str = "", attention: str = "", round: int | None = None,
+               sort: str = "recent", desc: bool = False, exceptionsOnly: bool = False,
+               page: int = 1, pageSize: int = Query(50, le=100), idsOnly: bool = False):
+    from app.services import cert_console_certs as cc
+    rows = cc.filter_certs(cc.load_facts(db, _visible(db, user)), _flt(
+        q=q, cr=cr, bank=bank, status=status, stage=stage, lane=lane, flag=flag, attention=attention, round=round,
+        sort=sort, desc=desc, exceptionsOnly=exceptionsOnly), _now())
+    if idsOnly:
+        return sorted({r["orgId"] for r in rows})
+    return _page(rows, page, pageSize)
+
+
+@router.get("/board")
+def status_board(db: DbDep, user: CurrentUser, cr: str = "", bank: str = "", round: int | None = None,
+                 exceptionsOnly: bool = False):
+    from app.services import cert_console_certs as cc
+    return cc.status_board(cc.load_facts(db, _visible(db, user)),
+                           _flt(cr=cr, bank=bank, round=round, exceptionsOnly=exceptionsOnly), _now())
+
+
+@router.get("/attention")
+def list_attention(db: DbDep, user: CurrentUser, kind: str = "", cr: str = "", bank: str = "", status: str = "",
+                   round: int | None = None, exceptionsOnly: bool = False, page: int = 1,
+                   pageSize: int = Query(50, le=100)):
+    from app.services import cert_console_certs as cc
+    return cc.list_attention(cc.load_facts(db, _visible(db, user)), _flt(
+        kind=kind, cr=cr, bank=bank, status=status, round=round, exceptionsOnly=exceptionsOnly,
+        page=page, pageSize=pageSize), _now())
+
+
+@router.get("/certs/{cid}")
+def get_cert(cid: str, db: DbDep, user: CurrentUser):
+    from app.services import cert_console_certs as cc
+    return cc.get_cert(db, _cert(db, user, cid), _now())
+
+
+@router.get("/certs/{cid}/runs")
+def cert_runs(cid: str, db: DbDep, user: CurrentUser):
+    from app.services import cert_console_certs as cc
+    return cc.runs_of(db, _cert(db, user, cid))
+
+
+class AttemptBody(BaseModel):
+    reason: str = ""
+    mode: Literal["simulator", "application"] | None = None  # "application" = Round 2
+
+
+def _start_attempt(db, user, f, bg: BackgroundTasks, reason: str, previous_run_id: str | None,
+                   mode: str | None = None) -> int:
+    """Check what can be checked now, then run the attempt in the background (a round can take
+    minutes). It runs what the partner declared when ready, as the automatic first attempt does."""
+    from app.core.config import settings
+    from app.services import cert_console_certs as cc
+    from app.services.assignment_status import clear_block
+    from app.services.certification_dispatch import _resolve_harness, run_certification
+    try:
+        harness = _resolve_harness(None)
+    except ValueError:
+        harness = None
+    if harness is None:
+        raise HTTPException(409, "The active domain pack declares no certification harness — nothing to run")
+    declared = cc.readiness_payload(db, f.cr_id, f.partner_id)
+    test_data = dict(declared.get("test_data") or {})
+    if mode:
+        test_data["modes"] = {"authority_mode": mode, "partner_mode": mode}
+    if (test_data.get("modes") or {}).get("authority_mode") == "application" and not settings.cert_trigger_url:
+        raise HTTPException(409, "Round 2 needs the authority's application trigger (CERT_TRIGGER_URL), which is not set")
+    a = db.scalars(select(ChangePartnerAssignment).where(
+        ChangePartnerAssignment.change_request_id == f.cr_id,
+        ChangePartnerAssignment.partner_id == f.partner_id)).first()
+    if a is not None and clear_block(a, db, actor_user_id=user.id, reason=f"Cleared to start attempt {f.attempt + 1}"):
+        db.commit()
+    bg.add_task(run_certification, f.cr_id, f.partner_id, declared.get("role") or "", test_data,
+                declared.get("test_data_per_case") or {}, {
+                    "dispatched_by": "operator", "started_by_user_id": user.id, "reason": reason,
+                    "previous_run_id": previous_run_id})
+    return f.attempt + 1
+
+
+@router.post("/certs/{cid}/start", status_code=202)
+def start_cert(cid: str, bg: BackgroundTasks, db: DbDep, user: CurrentUser):
+    """Run the first attempt of a certification the partner has declared ready for."""
+    from app.services import cert_console_certs as cc
+    _workflow_role(user)
+    f = _cert(db, user, cid)
+    try:
+        cc.can_start(f)
+    except cc.Refused as e:
+        raise HTTPException(409, str(e)) from None
+    return {"ok": True, "attempt": _start_attempt(db, user, f, bg, "First attempt", None)}
+
+
+@router.post("/certs/{cid}/rerun", status_code=202)
+def rerun_cert(cid: str, body: AttemptBody, bg: BackgroundTasks, db: DbDep, user: CurrentUser):
+    """Start the next attempt after a failed, unreported or blocked one. The reason and the user are
+    stored on the run; a block is cleared first."""
+    from app.services import cert_console_certs as cc
+    _workflow_role(user)
+    reason = (body.reason or "").strip()
+    if not reason:
+        raise HTTPException(422, "A reason is required")
+    f = _cert(db, user, cid)
+    try:
+        cc.can_rerun(f)
+    except cc.Refused as e:
+        raise HTTPException(409, str(e)) from None
+    return {"ok": True, "attempt": _start_attempt(db, user, f, bg, reason, f.latest.id, body.mode)}
+
+
+@router.get("/banks")
+def list_banks(db: DbDep, user: CurrentUser, q: str = "", type: str = "", on: str = "", cr: str = "",
+               notCr: str = "", needs: bool = False, blocked: bool = False, sort: str = "name", desc: bool = False,
+               page: int = 1, pageSize: int = Query(50, le=100), idsOnly: bool = False):
+    from app.services import cert_console_certs as cc
+    rows = cc.filter_banks(cc.bank_rows(db, cc.load_facts(db, _visible(db, user)), _now()), _flt(
+        q=q, type=type, on=on, cr=cr, notCr=notCr, needs=needs, blocked=blocked, sort=sort, desc=desc))
+    if idsOnly:
+        return sorted({r["orgId"] for r in rows})
+    return _page(rows, page, pageSize)
+
+
+@router.get("/banks/{org_id}")
+def get_bank(org_id: str, db: DbDep, user: CurrentUser):
+    from app.services import cert_console_certs as cc
+    key = org_id.strip().lower()
+    row = next((b for b in cc.bank_rows(db, cc.load_facts(db, _visible(db, user)), _now())
+                if key in (b["orgId"].lower(), b["id"].lower())), None)
+    if row is None:
+        raise HTTPException(404, f"No partner with org id {org_id}")
+    return {k: v for k, v in row.items() if k != "crIds"}
+
+
+@router.get("/crs")
+def list_crs(db: DbDep, user: CurrentUser, q: str = ""):
+    from app.services import cert_console_certs as cc
+    visible = _visible(db, user)
+    facts = cc.load_facts(db, visible)
+    query = select(ChangeRequest).where(ChangeRequest.id.in_({x.cr_id for x in facts} or {""}))
+    rows = [cc.cr_rollup(cr, facts, _now()) for cr in db.scalars(query)]
+    n = q.strip().lower()
+    return sorted([r for r in rows if not n or n in r["title"].lower()], key=lambda r: r["title"])
+
+
+@router.get("/crs/{cr_id}")
+def get_cr(cr_id: str, db: DbDep, user: CurrentUser):
+    from app.core.change_access import is_creator_or_admin
+    from app.services import cert_console_certs as cc
+    cr = db.get(ChangeRequest, cr_id)
+    if cr is None:
+        raise HTTPException(404, "Change request not found")
+    if not is_creator_or_admin(user, cr):
+        raise HTTPException(403, "Not authorised for this change request")
+    return cc.cr_rollup(cr, cc.load_facts(db, None, change_id=cr_id), _now())
+
+
+def _page(rows, page, size):
+    from app.services.cert_console_partners import page_of
+    return page_of(rows, page, size)
 
 
 # ── Conversations: /conversations/{change_id}:{partner_id} ─────────────────

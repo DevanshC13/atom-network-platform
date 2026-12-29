@@ -34,7 +34,8 @@ def db_session():
     from app.core.database import Base
     from app.models.api_registry import ApiField, ApiMessage
     from app.models.phase_c import (
-        CertCaseSpec, CertRequestVariant, CertRun, CertTestResult, PartnerAgent)
+        A2AMessage, AssignmentStatusHistory, CertCaseSpec, CertFlowState, CertRequestVariant, CertRun, CertTestResult,
+        ChangePartnerAssignment, PartnerAgent)
     from app.models.sim_pack import SimPackPublication, SimPackRecord
 
     engine = create_engine("sqlite://")
@@ -42,7 +43,9 @@ def db_session():
         ApiMessage.__table__, ApiField.__table__, CertRun.__table__,
         CertTestResult.__table__, CertRequestVariant.__table__,
         CertCaseSpec.__table__, SimPackRecord.__table__,
-        SimPackPublication.__table__, PartnerAgent.__table__])
+        SimPackPublication.__table__, PartnerAgent.__table__,
+        ChangePartnerAssignment.__table__, AssignmentStatusHistory.__table__,
+        CertFlowState.__table__, A2AMessage.__table__])
     s = sessionmaker(bind=engine)()
     yield s
     s.close()

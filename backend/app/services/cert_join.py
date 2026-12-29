@@ -76,6 +76,66 @@ def deadline_for(run: CertRun):
     return started + timedelta(seconds=float(settings.cert_suite_deadline_s))
 
 
+async def certify(db: "Session", run: CertRun, *, reason: str) -> None:
+    """A completed all-PASS run: the assignment becomes CERTIFIED, the persisted
+    flow closes, and the partner gets the signoff notification."""
+    assignment = db.scalars(
+        select(ChangePartnerAssignment).where(
+            ChangePartnerAssignment.change_request_id == run.change_request_id,
+            ChangePartnerAssignment.partner_id == run.partner_id,
+        )
+    ).first()
+    if assignment:
+        set_status(
+            assignment, AssignmentStatus.CERTIFIED, db,
+            actor_partner_id=run.partner_id,
+            reason=f"All cases passed ({run.passed}/{run.total}) — {reason}",
+        )
+        db.commit()
+
+    # Close the persisted flow: RUNNING → COMPLETED. Loaded fresh — the
+    # dispatching process may be long gone (restart-safe by construction).
+    from app.services.cert_agent import flow_store
+    from app.services.cert_agent.flow import FlowState
+    from app.services.cert_agent.state_machine import Phase, Trigger
+
+    row = flow_store.load(db, run.cflow_id) if run.cflow_id else None
+    if row is not None:
+        flow = FlowState(run.cflow_id, phase=Phase(row.phase),
+                         persist=flow_store.persister(
+                             db, change_request_id=run.change_request_id,
+                             partner_id=run.partner_id,
+                             current_round=row.current_round))
+        flow.fire(Trigger.all_cases_passed)
+
+    partner = db.get(PartnerAgent, run.partner_id)
+    if partner is not None:
+        try:
+            # The WIRE enum, not the legacy DB enum in models.phase_c —
+            # only the protocol's carries the Part B signoff member.
+            from app.a2a_common import protocol as _proto
+            from app.services.a2a_client import send_task_to_partner
+
+            await send_task_to_partner(
+                partner=partner,
+                task_type=_proto.A2ATaskType.CERT_SIGNOFF_NOTIFICATION,
+                payload={
+                    "summary": (f"All {run.total} case(s) passed across both "
+                                f"classes — certification signed off ({reason})."),
+                    "all_passed": True,
+                    "cert_run_id": run.id,
+                    "signed_off_at": utcnow().isoformat(),
+                },
+                db=db,
+                change_request_id=run.change_request_id,
+                cflow_id=run.cflow_id,
+                cert_attempt=run.run_number,
+            )
+            db.commit()
+        except Exception:  # noqa: BLE001 — the DB verdict must survive a wire failure
+            logger.exception("cert_join: signoff send failed for run=%s", run.id)
+
+
 async def finalize_run(db: "Session", run: CertRun, *, reason: str) -> dict:
     """The terminal bookkeeping for a joined (or expired) run. Idempotent —
     a COMPLETED run is left untouched, so a partner report racing the deadline
@@ -108,61 +168,7 @@ async def finalize_run(db: "Session", run: CertRun, *, reason: str) -> dict:
     )
 
     if all_passed:
-        assignment = db.scalars(
-            select(ChangePartnerAssignment).where(
-                ChangePartnerAssignment.change_request_id == run.change_request_id,
-                ChangePartnerAssignment.partner_id == run.partner_id,
-            )
-        ).first()
-        if assignment:
-            set_status(
-                assignment, AssignmentStatus.CERTIFIED, db,
-                actor_partner_id=run.partner_id,
-                reason=f"Suite joined all-PASS ({run.passed}/{run.total}) — {reason}",
-            )
-            db.commit()
-
-        # Close the persisted flow: RUNNING → COMPLETED. Loaded fresh — the
-        # dispatching process may be long gone (restart-safe by construction).
-        from app.services.cert_agent import flow_store
-        from app.services.cert_agent.flow import FlowState
-        from app.services.cert_agent.state_machine import Phase, Trigger
-
-        row = flow_store.load(db, run.cflow_id) if run.cflow_id else None
-        if row is not None:
-            flow = FlowState(run.cflow_id, phase=Phase(row.phase),
-                             persist=flow_store.persister(
-                                 db, change_request_id=run.change_request_id,
-                                 partner_id=run.partner_id,
-                                 current_round=row.current_round))
-            flow.fire(Trigger.all_cases_passed)
-
-        partner = db.get(PartnerAgent, run.partner_id)
-        if partner is not None:
-            try:
-                # The WIRE enum, not the legacy DB enum in models.phase_c —
-                # only the protocol's carries the Part B signoff member.
-                from app.a2a_common import protocol as _proto
-                from app.services.a2a_client import send_task_to_partner
-
-                await send_task_to_partner(
-                    partner=partner,
-                    task_type=_proto.A2ATaskType.CERT_SIGNOFF_NOTIFICATION,
-                    payload={
-                        "summary": (f"All {run.total} case(s) passed across both "
-                                    f"classes — certification signed off ({reason})."),
-                        "all_passed": True,
-                        "cert_run_id": run.id,
-                        "signed_off_at": utcnow().isoformat(),
-                    },
-                    db=db,
-                    change_request_id=run.change_request_id,
-                    cflow_id=run.cflow_id,
-                    cert_attempt=run.run_number,
-                )
-                db.commit()
-            except Exception:  # noqa: BLE001 — the DB verdict must survive a wire failure
-                logger.exception("cert_join: signoff send failed for run=%s", run.id)
+        await certify(db, run, reason=reason)
 
     return {"finalized": True, "all_passed": all_passed,
             "unreported": unreported, "reason": reason}

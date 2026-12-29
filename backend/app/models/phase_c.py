@@ -1016,6 +1016,9 @@ class CertRun(Base):
     dispatched_by: Mapped[str | None] = mapped_column(String(20), nullable=True)
     previous_run_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     fix_notification_message_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
+    # Migration 0004: the operator who started this attempt and the reason they gave.
+    reason: Mapped[str | None] = mapped_column(Text, nullable=True)
+    started_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     # CERT-7 (migration 0136): the C-1 coverage note AS BUILT for this round —
     # uncoverable APIs, unconstrained changed fields, §3.1 gaps, the baseline
     # fallback flag. Copied, never re-derived: a mid-cert registry edit must

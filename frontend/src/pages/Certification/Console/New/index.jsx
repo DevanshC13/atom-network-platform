@@ -88,7 +88,7 @@ function Shell({ children }) {
             <h1 ref={h1Ref} tabIndex={-1} style={{ margin: 0, fontSize: 20, fontWeight: 700, outline: 'none' }}>{heading}</h1>
             {LIVE ? <Pill color={C.green} title="Reading and writing the real backend">Live</Pill> : <Pill color={C.amber}>Mock data</Pill>}
             {!LIVE_FORCED && <button type="button" onClick={toggleLive}
-              title={LIVE ? 'Go back to the built-in mock data' : 'Use the real backend where it is wired (Partner rollout); everything else stays on mock data'}
+              title={LIVE ? 'Go back to the built-in mock data' : 'Use the real backend: Partner rollout, Messages, Dashboard, Explorer and certifications with their attempts. Parts not connected yet say so.'}
               style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', fontSize: 12, color: 'var(--accent)', textDecoration: 'underline', textUnderlineOffset: 2 }}>
               {LIVE ? 'Use mock data' : 'Use live data'}
             </button>}

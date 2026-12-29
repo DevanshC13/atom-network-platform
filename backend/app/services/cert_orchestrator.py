@@ -1420,6 +1420,7 @@ async def orchestrate_cert_run_precert_engine(
             dispatched_by=_meta.get("dispatched_by") or "operator",
             previous_run_id=_meta.get("previous_run_id"),
             fix_notification_message_id=_meta.get("fix_notification_message_id"),
+            reason=_meta.get("reason"), started_by_user_id=_meta.get("started_by_user_id"),
             # C-7: the coverage note exactly as this round was built.
             coverage={
                 "summary": build.summary(),

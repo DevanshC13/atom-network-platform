@@ -643,7 +643,7 @@ export function decideConfig(cflowId, { decision, overrides = {}, reason, by = '
 }
 
 /** Re-run is offered only when a certification has run and is failed or blocked. Takes a certSummary/getCert shape. */
-export const canRerun = (cert) => !!cert && cert.status !== 'withdrawn' && cert.attempt > 0 && (cert.flags?.includes('blocked') || cert.counts?.failed > 0)
+export const canRerun = (cert) => !!cert && cert.status !== 'withdrawn' && cert.attempt > 0 && (cert.flags?.includes('blocked') || cert.counts?.failed > 0 || cert.counts?.unreported > 0)
 
 export function rerunCert(cflowId, reason, by = 'You') {
   const c = CERT_BY_ID[cflowId]

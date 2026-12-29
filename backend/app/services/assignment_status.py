@@ -123,6 +123,20 @@ FORCED_ADVANCE_PATH = (
 FORCED_REASON_PREFIX = "FORCED"
 
 
+def clear_block(assignment: ChangePartnerAssignment, db: Session, *, actor_user_id: str | None,
+                reason: str = "Unblocked") -> bool:
+    """Clear the BLOCKED flag with a history row. False when it was not blocked. Caller commits."""
+    if assignment.blocked_at is None:
+        return False
+    status = assignment.status.value if hasattr(assignment.status, "value") else assignment.status
+    assignment.blocked_at = None
+    assignment.blocked_reason = None
+    db.add(AssignmentStatusHistory(id=generate_uuid(), assignment_id=assignment.id,
+                                   from_status=f"{status} (blocked)", to_status=status,
+                                   actor_user_id=actor_user_id, reason=reason))
+    return True
+
+
 def force_advance_to_certifying(
     assignment: ChangePartnerAssignment,
     db: Session,

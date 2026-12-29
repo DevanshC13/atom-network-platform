@@ -79,7 +79,7 @@ function ResultsRoot({ c, round }) {
   })
   return (
     <div>
-      <Section title="Cases that need a decision" right={todo.data && <span style={{ display: 'inline-flex', gap: 12, alignItems: 'center' }}><BulkConfirm cflowId={c.cflowId} round={round} /><span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{todo.data.total > todo.data.items.length ? `${todo.data.items.length} of ${todo.data.total}` : ''}</span></span>}>
+      <Section title="Cases that need a decision" right={todo.data && <span style={{ display: 'inline-flex', gap: 12, alignItems: 'center' }}>{!LIVE && <BulkConfirm cflowId={c.cflowId} round={round} />}<span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{todo.data.total > todo.data.items.length ? `${todo.data.items.length} of ${todo.data.total}` : ''}</span></span>}>
         {!todo.data ? <span className="skeleton" style={{ width: '40%', height: 14 }} />
           : !todo.data.total ? <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Nothing to decide in this round. Failed cases show up here when the AI check or an exception needs a person.</div>
             : (
@@ -128,13 +128,18 @@ function ResultsRoot({ c, round }) {
   )
 }
 
+/** Live mode: what on this page is not read from the server yet. */
+function NotConnected() {
+  return <div style={{ margin: '12px 0', fontSize: 11.5, color: 'var(--text-muted)' }}>Not connected yet: test cases, transactions, A2A traffic, reports and activity for a certification. Those tabs stay empty in live mode.</div>
+}
+
 /** The Run chips, when there is more than one attempt. Rounds are switched in the Test results card. */
 function RunChips({ c, onTab }) {
   const [s, set] = useUrlState({})
   const { data: runs } = useQuery({ queryKey: ['pv', 'runs', c.cflowId], queryFn: () => listRuns(c.cflowId) })
   const current = Number(s.run) || c.attempt
   const picked = runs?.find(r => r.runNumber === current)
-  if (!(runs?.length > 1)) return <div style={{ height: 12 }} />
+  if (!(runs?.length > 1)) return LIVE ? <NotConnected /> : <div style={{ height: 12 }} />
   return (
     <div style={{ display: 'grid', gap: 8, margin: '12px 0' }}>
       {(
@@ -150,11 +155,14 @@ function RunChips({ c, onTab }) {
           })}
           {picked && <span style={{ fontSize: 11.5, color: 'var(--text-muted)', marginLeft: 4, display: 'inline-flex', gap: 6, alignItems: 'center' }}>
             {fmtDate(picked.startedAt)}
+            {picked.startedBy && <><span>·</span><span>{picked.startedBy}{picked.reason ? `: ${picked.reason}` : ''}</span></>}
             {picked.runNumber !== c.attempt ? <><span>·</span><CountsLine counts={picked} /></>
+              : picked.unreported > 0 && !picked.failed ? <><span>·</span><span style={{ color: C.amber, fontWeight: 600 }}>{picked.unreported} not reported by the partner</span></>
               : picked.failed > 0 && <><span>·</span><button onClick={() => onTab('results')} style={{ border: 'none', background: 'none', padding: '4px 2px', margin: '-4px -2px', cursor: 'pointer', color: C.red, fontWeight: 600, fontSize: 11.5 }}>{picked.failed} failed</button></>}
           </span>}
         </div>
       )}
+      {LIVE && <NotConnected />}
       {!LIVE && picked && picked.runNumber !== c.attempt && (
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Mock data: the tabs below show the latest attempt’s detail; an earlier attempt’s summary is shown above.</div>
       )}
@@ -264,7 +272,7 @@ export default function CertPane({ cert, loc, round }) {
     const t = setTimeout(() => panelRef.current?.scrollIntoView({ block: 'start', behavior: 'smooth' }), 350)
     return () => clearTimeout(t)
   }, [caseOpen, ready])
-  if (cert.error) return <Empty title="Certification not found">{cert.error.message} <Link to={EXPLORE} className="pv-link">Back to Explorer</Link></Empty>
+  if (cert.error) return <Empty title={cert.error.status === 404 || /not found/i.test(cert.error.message) ? 'Certification not found' : 'Couldn’t load this certification'}>{cert.error.message} <Link to={EXPLORE} className="pv-link">Back to Explorer</Link></Empty>
   const c = cert.data
   if (!c) return <span className="skeleton" style={{ width: '50%', height: 16 }} />
   const deep = !!loc.subset
@@ -412,7 +420,8 @@ function StartCertButton({ c }) {
   const start = useMutation({ mutationFn: () => startCertification(c.cflowId, who), onSuccess: () => { qc.invalidateQueries({ queryKey: ['pv'] }); qc.invalidateQueries({ queryKey: ['conv'] }); announce('Certification started. Round 1 is running.') } })
   if (c.status !== 'ready_for_certification' || !canOperate) return null
   // Not startable yet: the setup callout or the blocked banner already says why.
-  if (c.configPending || c.step < 3 || c.flags?.includes('blocked')) return null
+  // The mock's setup steps (request → approval → environment) come first; the live flow has none.
+  if (c.configPending || (!LIVE && c.step < 3) || c.flags?.includes('blocked')) return null
   return (
     <span style={{ display: 'inline-flex', gap: 8, alignItems: 'center' }}>
       {start.error && <span style={{ fontSize: 12, color: 'var(--danger)' }}>{start.error.message}</span>}

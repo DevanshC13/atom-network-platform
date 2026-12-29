@@ -406,6 +406,7 @@ async def run_round(
         dispatched_by=meta.get("dispatched_by"),
         previous_run_id=meta.get("previous_run_id"),
         fix_notification_message_id=meta.get("fix_notification_message_id"),
+        reason=meta.get("reason"), started_by_user_id=meta.get("started_by_user_id"),
         coverage={
             "summary": scope.result.summary(),
             "fallback": scope.result.fallback,
@@ -422,6 +423,7 @@ async def run_round(
     run.coverage["evidence"] = modes.evidence()
     db.add(run)
     db.flush()
+    _mark_certifying(db, change_id, partner_id, run_number)
 
     api_of = {c.get("case_id"): c.get("api") for c in catalogue}
     counters = {"PASS": 0, "FAIL": 0, "SKIP": 0, "ERROR": 0}
@@ -569,4 +571,21 @@ async def run_round(
         **modes.as_dict(), "evidence": modes.evidence(),
     }
     logger.info("sim_pack round %s r%d: %s", cflow_id, run_number, summary)
+    if certified and not _awaiting:
+        # No partner half to join, so the join never runs: certify here.
+        from app.services import cert_join
+        await cert_join.certify(db, run, reason=f"attempt {run_number}, authority-side cases only")
     return summary
+
+
+def _mark_certifying(db: "Session", change_id: str, partner_id: str, run_number: int) -> None:
+    from sqlalchemy import select
+
+    from app.models.phase_c import AssignmentStatus, ChangePartnerAssignment
+    from app.services.assignment_status import set_status
+
+    a = db.scalars(select(ChangePartnerAssignment).where(
+        ChangePartnerAssignment.change_request_id == change_id,
+        ChangePartnerAssignment.partner_id == partner_id)).first()
+    if a is not None:
+        set_status(a, AssignmentStatus.CERTIFYING, db, reason=f"Attempt {run_number} started")

@@ -254,8 +254,8 @@ def partners_page(r: Rollout, f: dict) -> dict:
         rows = [x for x in rows if x["openRequests"]]
     elif st:
         rows = [x for x in rows if x["status"] == st]
-    sev = lambda x: (4 if x["blocked"] else 0) + (2 if x["openRequests"] else 0) + (1 if x["behind"] else 0)  # noqa: E731
-    rows.sort(key=lambda x: (-sev(x), PRE_CERT.index(x["status"]), x["name"]))
+    rows.sort(key=lambda x: (-((4 if x["blocked"] else 0) + (2 if x["openRequests"] else 0) + (1 if x["behind"] else 0)),
+                             PRE_CERT.index(x["status"]), x["name"]))
     return page_of(rows, f.get("page"), f.get("pageSize") or 20)
 
 

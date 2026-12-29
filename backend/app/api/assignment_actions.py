@@ -162,20 +162,10 @@ def block_partner(
 @router.post("/changes/{change_id}/partners/{partner_id}/unblock")
 def unblock_partner(change_id: str, partner_id: str, db: DbDep, user: AdminUser):
     """Clear the BLOCKED concurrent flag."""
+    from app.services.assignment_status import clear_block
     a = _load(db, change_id, partner_id)
-    if a.blocked_at is None:
+    if not clear_block(a, db, actor_user_id=user.id):
         raise HTTPException(status_code=409, detail="Partner is not blocked")
-    a.blocked_at = None
-    a.blocked_reason = None
-
-    db.add(AssignmentStatusHistory(
-        id=generate_uuid(),
-        assignment_id=a.id,
-        from_status=f"{_current(a)} (blocked)",
-        to_status=_current(a),
-        actor_user_id=user.id,
-        reason="Unblocked",
-    ))
     db.commit()
     logger.info("unblock: change=%s partner=%s by=%s", change_id, partner_id, user.username)
     return _serialize(a)

@@ -110,7 +110,7 @@ function AutomationLine({ c, open, onToggle }) {
     <div style={{ display: 'flex', alignItems: 'center', gap: 8, marginTop: 10, paddingTop: 8, borderTop: '1px solid var(--border-subtle)', fontSize: 12, color: 'var(--text-secondary)' }}>
       <Bot size={14} style={{ color: 'var(--text-muted)', flexShrink: 0 }} />
       <span style={{ minWidth: 0, overflow: 'hidden', textOverflow: 'ellipsis', whiteSpace: 'nowrap' }}>
-        {!now && !done ? 'Automation hasn’t started yet — it begins when the bank sends its setup.'
+        {!now && !done ? 'Automation hasn’t started yet — it begins when the partner declares ready.'
           : !now ? <>Automation finished · all {steps.length} steps done</>
           : <>Automation {paused ? <b style={{ color: C.rose }}>paused before</b> : now.state === 'stopped' ? 'stopped before' : 'next step:'} <b style={{ color: 'var(--text-primary)' }}>{now.label}</b> · step {i + 1} of {steps.length}</>}
       </span>
@@ -187,7 +187,8 @@ const partsOf = (k) => [
   { key: 'passed', label: 'Passed', n: k.passed, color: C.green },
   { key: 'waived', label: 'Accepted exception', n: k.waived, color: C.purple },
   { key: 'failed', label: 'Failed', n: k.failed, color: C.red },
-  { key: 'pending', label: 'Not run yet', n: Math.max(0, k.total - executed(k)), color: 'var(--border)' },
+  { key: 'unreported', label: 'Not reported by the partner', n: k.unreported || 0, color: C.amber },
+  { key: 'pending', label: 'Not run yet', n: Math.max(0, k.total - executed(k) - (k.unreported || 0)), color: 'var(--border)' },
 ]
 
 /** One whole split into its outcomes, no text on the bar — hover a part for its count. */
@@ -235,7 +236,7 @@ export function TestsCard({ c, round: asked, onRound, onGroup }) {
                 </div>
                 <SegBar counts={k} height={12} />
                 <div style={{ display: 'grid', gridTemplateColumns: 'repeat(2, minmax(0, 1fr))', gap: '4px 14px', marginTop: 8, fontSize: 11.5, color: 'var(--text-secondary)' }}>
-                  {partsOf(k).map(pt => (
+                  {partsOf(k).filter(pt => pt.key !== 'unreported' || pt.n > 0).map(pt => (
                     <span key={pt.key} style={{ display: 'inline-flex', alignItems: 'center', gap: 5, whiteSpace: 'nowrap' }}>
                       <span style={{ width: 9, height: 9, borderRadius: 2, background: pt.color, flexShrink: 0 }} />{pt.label} <b style={{ color: 'var(--text-primary)' }}>{pt.n.toLocaleString('en-US')}</b>
                     </span>
