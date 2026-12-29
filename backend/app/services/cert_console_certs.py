@@ -576,12 +576,14 @@ def status_board(facts: list[Facts], f: dict, now: datetime) -> dict:
 
 # ── Banks and changes ───────────────────────────────────────────────────────
 
-def bank_rows(db: Session, facts: list[Facts], now: datetime) -> list[dict]:
+def bank_rows(db: Session, facts: list[Facts], now: datetime, *, master: bool = True) -> list[dict]:
+    """Every partner in the master, or (``master=False``) only those on the caller's changes."""
     by: dict[str, list[Facts]] = defaultdict(list)
     for x in facts:
         by[x.partner_id].append(x)
     out = []
-    for p in db.scalars(select(PartnerAgent)):
+    q = select(PartnerAgent) if master else select(PartnerAgent).where(PartnerAgent.id.in_(list(by) or [""]))
+    for p in db.scalars(q):
         types = p.partner_type if isinstance(p.partner_type, list) else [p.partner_type] if p.partner_type else []
         if "cert_engine" in types:
             continue

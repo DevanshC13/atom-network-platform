@@ -180,6 +180,16 @@ register_coldstore_read_through()
 # nginx should also set this header, but the app layer ensures it is
 # present even when the proxy configuration is missed.
 
+# No id contains a control character, and a NUL byte reaches Postgres as an
+# unhandled ValueError (500) from any route that looks a path id up.
+@app.middleware("http")
+async def reject_control_chars_in_path(request: Request, call_next):
+    if any(ord(ch) < 32 for ch in request.url.path):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=404, content={"detail": "Not found"})
+    return await call_next(request)
+
+
 @app.middleware("http")
 async def add_hsts_header(request: Request, call_next):
     response = await call_next(request)

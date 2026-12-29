@@ -15,7 +15,7 @@ from fastapi import APIRouter, BackgroundTasks, Depends, HTTPException, Query
 from pydantic import BaseModel
 from sqlalchemy import select, func
 
-from app.core.change_access import require_change_access, require_workflow_role
+from app.core.change_access import require_active_assignment, require_change_access, require_workflow_role
 from app.core.deps import DbDep, CurrentUser
 from app.models.change_request import ChangeRequest, ChangeStatus
 from app.models.phase_c import (
@@ -191,7 +191,7 @@ def assign_partners(change_id: str, body: AssignPartnersRequest, db: DbDep, _: C
     return {"assigned": assigned, "count": len(assigned)}
 
 
-@router.delete("/changes/{change_id}/partners/{partner_id}")
+@router.delete("/changes/{change_id}/partners/{partner_id}", dependencies=[Depends(require_workflow_role)])
 def remove_partner_assignment(change_id: str, partner_id: str, db: DbDep, _: CurrentUser):
     """Remove a partner assignment from a change request."""
     assignment = db.scalars(
@@ -1011,7 +1011,7 @@ async def receive_partner_query(change_id: str, partner_id: str, db: DbDep, _: C
     }
 
 
-@router.post("/changes/{change_id}/partners/{partner_id}/negotiation/respond")
+@router.post("/changes/{change_id}/partners/{partner_id}/negotiation/respond", dependencies=[Depends(require_active_assignment)])
 async def approve_and_respond(
     change_id: str,
     partner_id: str,
@@ -2134,7 +2134,7 @@ def cert_txns(change_id: str, partner_id: str, db: DbDep, _: CurrentUser):
 
 
 
-@router.post("/changes/{change_id}/partners/{partner_id}/cert/dispatch")
+@router.post("/changes/{change_id}/partners/{partner_id}/cert/dispatch", dependencies=[Depends(require_workflow_role)])
 async def dispatch_certification(change_id: str, partner_id: str, db: DbDep,
                                  user: CurrentUser,
                                  body: dict | None = None):

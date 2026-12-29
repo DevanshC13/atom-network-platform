@@ -102,7 +102,8 @@ def _check(conn: HTTPConnection, db, *, kit_read_ok: bool) -> None:
         raise HTTPException(status_code=status.HTTP_401_UNAUTHORIZED,
                             detail="Not authenticated")
 
-    change = db.get(ChangeRequest, change_id)
+    # A NUL byte reaches Postgres as a DataError (500); no real id has control characters.
+    change = None if any(ord(ch) < 32 for ch in change_id) else db.get(ChangeRequest, change_id)
     if not change:
         raise HTTPException(status_code=status.HTTP_404_NOT_FOUND,
                             detail="Change request not found")
@@ -162,6 +163,20 @@ def require_workflow_role(conn: HTTPConnection, db=Depends(_db)) -> None:
             status_code=status.HTTP_403_FORBIDDEN,
             detail="Requires " + " or ".join(
                 sorted(r.value for r in WORKFLOW_ROLES)))
+
+
+def require_active_assignment(conn: HTTPConnection, db=Depends(_db)) -> None:
+    """The ``{partner_id}`` is on the ``{change_id}`` and has not withdrawn — for routes that send a
+    partner something about a change. Without it a change's creator could message any partner."""
+    from app.models.phase_c import AssignmentStatus, ChangePartnerAssignment
+    change_id, partner_id = conn.path_params.get("change_id"), conn.path_params.get("partner_id")
+    if not change_id or not partner_id or any(ord(ch) < 32 for ch in change_id + partner_id):
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Partner is not on this change")
+    a = db.query(ChangePartnerAssignment).filter(
+        ChangePartnerAssignment.change_request_id == change_id,
+        ChangePartnerAssignment.partner_id == partner_id).first()
+    if a is None or a.status == AssignmentStatus.WITHDRAWN:
+        raise HTTPException(status_code=status.HTTP_404_NOT_FOUND, detail="Partner is not on this change")
 
 
 def require_change_or_kit_access(conn: HTTPConnection, db=Depends(_db)) -> None:
