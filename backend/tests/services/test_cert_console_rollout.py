@@ -114,7 +114,7 @@ def test_a_question_is_listed_once_and_keyed_for_the_reply(db):
         ("question", f"question:{P1}:general:corr-1"),
     ]
     assert v["open"][1]["topic"] == "Is a separate callback endpoint needed?"
-    assert v["open"][0]["banks"] == [{"id": P1, "name": "Olive Partner", "orgId": ""}]
+    assert v["open"][0]["banks"] == [{"id": P1, "name": "Olive Partner", "orgId": P1}]  # no org id: keyed by id
 
 
 def test_clustered_requests_from_two_partners_are_one_shared_item(db):

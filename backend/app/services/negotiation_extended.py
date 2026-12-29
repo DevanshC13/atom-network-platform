@@ -86,6 +86,8 @@ def create_round_state(
     partner_id: str,
     round_number: int,
     db: Session,
+    *,
+    kit_version: int | None = None,
 ) -> tuple[NegotiationRoundState, bool]:
     """Create a new round state for (change, partner, round).
 
@@ -114,6 +116,7 @@ def create_round_state(
         change_request_id=change_request_id,
         partner_id=partner_id,
         round_number=round_number,
+        kit_version=kit_version,
         started_at=now,
         deadline_at=now + _ROUND_DELTA,
         status=RoundStatus.OPEN.value,
@@ -125,6 +128,26 @@ def create_round_state(
         round_number, change_request_id, partner_id, state.deadline_at.isoformat(),
     )
     return state, True
+
+
+def open_version_round(
+    change_request_id: str, partner_id: str, kit_version: int, db: Session,
+) -> tuple[NegotiationRoundState, bool]:
+    """The feedback window for one kit version: the next round number for this partner, opened once.
+
+    A re-send of the same version finds its round and returns it (was_created=False), so the
+    partner is not signalled twice. A new version always gets a fresh round, even after
+    "Continue" rounds on the previous one.
+    """
+    rounds = db.query(NegotiationRoundState).filter(
+        NegotiationRoundState.change_request_id == change_request_id,
+        NegotiationRoundState.partner_id == partner_id,
+    ).all()
+    mine = [r for r in rounds if r.kit_version == kit_version]
+    if mine:
+        return max(mine, key=lambda r: r.round_number), False
+    nxt = max((r.round_number for r in rounds), default=0) + 1
+    return create_round_state(change_request_id, partner_id, nxt, db, kit_version=kit_version)
 
 
 def mark_round_responded(
@@ -252,7 +275,8 @@ def advance_round_no_change(
         # visible change.
         cr.negotiation_finalized_at = None
         for pid in partner_ids:
-            _state, was_created = create_round_state(change_request_id, pid, next_round, db)
+            _state, was_created = create_round_state(change_request_id, pid, next_round, db,
+                                                     kit_version=cr.negotiation_version or 1)
             if was_created:
                 events.append(RoundEvent(
                     kind="opened",
@@ -348,7 +372,8 @@ def advance_or_freeze_after_close(
         next_round = current_round + 1
         cr.negotiation_finalized_at = None
         for pid in partner_ids:
-            _state, was_created = create_round_state(change_request_id, pid, next_round, db)
+            _state, was_created = create_round_state(change_request_id, pid, next_round, db,
+                                                     kit_version=cr.negotiation_version or 1)
             if was_created:
                 events.append(RoundEvent(
                     kind="opened",

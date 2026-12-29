@@ -252,7 +252,11 @@ export function KitTab({ r, onGoNegotiation }) {
           <DataTable rows={k.ships.map((s, i) => ({ ...s, rowId: `${s.version}:${s.at}:${i}` }))} rowKey="rowId" density="compact"
             columns={[
               { key: 'version', label: 'Version', width: 90, render: s => <b>v{s.version}</b> },
-              { key: 'at', label: 'Sent', width: 170, render: s => <span>{fmtDay(s.at)} <span style={muted}>· {s.by}</span></span> },
+              { key: 'at', label: 'Sent', width: 220, render: s => (s.sends?.length > 1 ? (
+                <span style={{ display: 'grid', gap: 2 }}>
+                  {s.sends.map((x, i) => <span key={i}>{fmtDay(x.at)} <span style={muted}>· {x.by} · {x.partners.toLocaleString('en-US')} {x.partners === 1 ? 'partner' : 'partners'}{i ? ' · sent again' : ''}</span></span>)}
+                </span>
+              ) : <span>{fmtDay(s.at)} <span style={muted}>· {s.by}</span></span>) },
               { key: 'partners', label: 'Partners', width: 90, render: s => s.partners.toLocaleString('en-US') },
               { key: 'items', label: 'Items', width: 70, render: s => s.items },
               { key: 'changes', label: 'What changed', render: s => s.changes?.length ? s.changes.join('; ') : <span style={muted}>{s.version === 1 ? 'First version' : 'No changes'}</span> },

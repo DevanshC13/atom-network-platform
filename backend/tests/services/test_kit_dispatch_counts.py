@@ -36,6 +36,7 @@ def db_session():
     from app.models.change_request import ChangeRequest
     from app.models.notification import Notification
     from app.models.phase_c import (
+        A2AMessage,
         AssignmentStatusHistory,
         ChangePartnerAssignment,
         NegotiationRoundState,
@@ -52,6 +53,7 @@ def db_session():
             AssignmentStatusHistory.__table__,
             NegotiationRoundState.__table__,
             Notification.__table__,
+            A2AMessage.__table__,
         ],
     )
     s = sessionmaker(bind=engine)()

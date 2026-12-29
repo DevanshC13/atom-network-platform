@@ -604,6 +604,8 @@ class A2AMessage(Base):
     jwt_sub: Mapped[str | None] = mapped_column(String(64), nullable=True)
     jwt_iat: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
     jwt_exp: Mapped[datetime | None] = mapped_column(DateTime(timezone=True), nullable=True)
+    # Migration 0005: the user who sent an outbound kit (version history shows each send).
+    sent_by_user_id: Mapped[str | None] = mapped_column(String(36), nullable=True)
     latency_ms: Mapped[int | None] = mapped_column(Integer, nullable=True)
     error_code: Mapped[str | None] = mapped_column(String(40), nullable=True)
     client_cert_fingerprint: Mapped[str | None] = mapped_column(String(64), nullable=True)
@@ -930,6 +932,9 @@ class NegotiationRoundState(Base):
     change_request_id: Mapped[str] = mapped_column(String(36), ForeignKey("change_requests.id"), nullable=False, index=True)
     partner_id: Mapped[str] = mapped_column(String(36), ForeignKey("partner_agents.id"), nullable=False, index=True)
     round_number: Mapped[int] = mapped_column(Integer, nullable=False)
+    # Migration 0005: the kit version this round's window is for. "Continue" opens another round on
+    # the same version, so round_number alone no longer says which version a round belongs to.
+    kit_version: Mapped[int | None] = mapped_column(Integer, nullable=True)
     started_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     deadline_at: Mapped[datetime] = mapped_column(DateTime(timezone=True), nullable=False)
     status: Mapped[str] = mapped_column(String(30), nullable=False, default=RoundStatus.OPEN.value)

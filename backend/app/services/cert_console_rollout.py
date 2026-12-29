@@ -99,7 +99,9 @@ class Negotiation:
     def __init__(self, db: Session, cr: ChangeRequest):
         self.db, self.cr = db, cr
         cid = cr.id
-        self.names = {p.id: p.name for p in db.scalars(select(PartnerAgent))}
+        partners = db.scalars(select(PartnerAgent)).all()
+        self.names = {p.id: p.name for p in partners}
+        self.org_ids = {p.id: p.cert_agent_partner_id for p in partners}
         self.ships_msgs = db.scalars(select(A2AMessage).where(
             A2AMessage.change_request_id == cid, A2AMessage.task_type == "change_communication",
             A2AMessage.direction == "outbound", A2AMessage.status.in_(_REACHED),
@@ -125,7 +127,7 @@ class Negotiation:
         ).order_by(A2AMessage.created_at.asc())).all()
 
     def partner(self, pid: str) -> dict:
-        return {"id": pid, "name": self.names.get(pid, "Unknown partner"), "orgId": ""}
+        return {"id": pid, "name": self.names.get(pid, "Unknown partner"), "orgId": self.org_ids.get(pid) or pid}
 
     @property
     def version(self) -> int:
@@ -141,17 +143,29 @@ class Negotiation:
         return "not_shipped"
 
     def ships(self) -> list[dict]:
+        """One row per version (first send), each listing every send of it: when, who, how many partners.
+        Sends by one user within a minute are one send."""
+        from app.models.user import User
+        ids = {m.sent_by_user_id for m in self.ships_msgs if m.sent_by_user_id}
+        names = {u.id: (u.full_name or u.username) for u in self.db.scalars(select(User).where(User.id.in_(ids)))} if ids else {}
         by_v: dict[int, dict] = {}
         for m in self.ships_msgs:
             v = _kit_version(m.payload)
             inner = _inner(m.payload)
+            who = names.get(m.sent_by_user_id, "Authority")
             s = by_v.setdefault(v, {
-                "version": v, "at": m.created_at, "by": "Authority", "partners": set(),
+                "version": v, "at": m.created_at, "by": who, "partners": set(), "sends": [],
                 "items": _kit_items(inner),
                 "changes": [inner["revision_summary"]] if v > 1 and inner.get("revision_summary") else [],
             })
             s["partners"].add(m.partner_id)
-        return [{**s, "at": _iso(s["at"]), "partners": len(s["partners"])}
+            last = s["sends"][-1] if s["sends"] else None
+            if last and last["by"] == who and (m.created_at - last["_at"]).total_seconds() < 60:
+                last["partners"].add(m.partner_id)
+            else:
+                s["sends"].append({"_at": m.created_at, "by": who, "partners": {m.partner_id}})
+        return [{**s, "at": _iso(s["at"]), "partners": len(s["partners"]),
+                 "sends": [{"at": _iso(x["_at"]), "by": x["by"], "partners": len(x["partners"])} for x in s["sends"]]}
                 for s in sorted(by_v.values(), key=lambda s: s["version"])]
 
     # ── requests ───────────────────────────────────────────────────────────
@@ -270,8 +284,10 @@ class Negotiation:
 
     def kit_changes(self) -> list[dict]:
         """Accepted or counter-offered asks decided since the current version went out, one line per group."""
-        last = max((m.created_at for m in self.ships_msgs if _kit_version(m.payload) == self.version), default=None)
-        since = _iso(last)
+        # Since the current version FIRST went out: re-sending it to another partner must not
+        # drop asks accepted earlier in this version from the next one.
+        first = min((m.created_at for m in self.ships_msgs if _kit_version(m.payload) == self.version), default=None)
+        since = _iso(first)
         lines: dict[str, dict] = {}
         for d in self.decided():
             if not d["intoKit"] or (since is not None and not (d["at"] and d["at"] > since)):

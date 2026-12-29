@@ -230,21 +230,19 @@ async def auto_prepare_revision(change_id: str) -> bool:
         if target > 3:
             return False
 
-        # Gap guard: only prepare v(N+1) once the round for the CURRENT version
-        # (round_number == N) exists and has closed. In the window after v(N)
-        # ships but before round N opens, max(round_number) is still N-1 — don't
-        # mistake "no open rounds yet" for "round N closed".
-        from sqlalchemy import func as _func
-        max_round = (
-            db.query(_func.max(NegotiationRoundState.round_number))
-            .filter(NegotiationRoundState.change_request_id == change_id)
-            .scalar()
-        ) or 0
-        if max_round < current_ver:
+        # Gap guard: only prepare v(N+1) once a round for the CURRENT version
+        # exists. In the window after v(N) ships but before its round opens,
+        # don't mistake "no open rounds yet" for "the v(N) round closed".
+        has_round = (
+            db.query(NegotiationRoundState.id)
+            .filter(NegotiationRoundState.change_request_id == change_id,
+                    NegotiationRoundState.kit_version == current_ver)
+            .first()
+        )
+        if has_round is None:
             logger.info(
-                "auto_prepare_revision: change=%s round for v%d not opened yet "
-                "(max_round=%d) — skipping",
-                change_id, current_ver, max_round,
+                "auto_prepare_revision: change=%s round for v%d not opened yet — skipping",
+                change_id, current_ver,
             )
             return False
         if (

@@ -58,13 +58,26 @@ class Partners:
     """name / org id / type / status for every partner, loaded once per request."""
 
     def __init__(self, db: Session):
-        self.by_id = {p.id: {"id": p.id, "name": p.name, "orgId": p.cert_agent_partner_id or "",
-                             "type": partner_type_of(p.partner_type), "status": _sval(p.status)}
+        # A partner with no precert org id is keyed by its id, as in the certification views.
+        self.by_id = {p.id: {"id": p.id, "name": p.name, "orgId": p.cert_agent_partner_id or p.id,
+                             "type": partner_type_of(p.partner_type), "status": _sval(p.status),
+                             "endpoint": bool(p.endpoint_url)}
                       for p in db.scalars(select(PartnerAgent))}
 
     def brief(self, pid: str) -> dict:
         p = self.by_id.get(pid) or {"name": "Unknown partner", "orgId": ""}
         return {"id": pid, "name": p["name"], "orgId": p["orgId"]}
+
+
+def kit_eval_passed(db: Session, change_id: str) -> bool | None:
+    """The kit's latest quality check (the advisory Product Kit → partners eval), or None if it never ran."""
+    from app.models.eval_verdict import EvalVerdict
+    from app.services.evaluation.checkpoints import CheckpointId
+    v = db.scalars(select(EvalVerdict).where(
+        EvalVerdict.change_request_id == change_id,
+        EvalVerdict.checkpoint_id == CheckpointId.PRODUCT_KIT_TO_PHASE_C.value,
+    ).order_by(EvalVerdict.created_at.desc())).first()
+    return None if v is None else bool(v.passed)
 
 
 def _on_version(msgs) -> dict[str, int]:
@@ -167,12 +180,12 @@ class Rollout(Negotiation):
             "crId": self.cr.id, "title": self.cr.title or "Untitled change", "releasedAt": _iso(self.cr.created_at),
             "version": self.version, "stage": stage, "stageLabel": STAGE_LABEL[stage],
             "hoursLeft": max(0, round((ends - self.now).total_seconds() / 3600)) if ends else None,
-            "evalPassed": None,
+            "evalPassed": kit_eval_passed(self.db, self.cr.id),
             "partners": len(live), "inRollout": len(pre), "inCertification": len(live) - len(pre),
             "blocked": blocked, "requests": requests, "questions": questions,
             "round": max((r.round_number for r in self.rounds), default=None), "maxRounds": MAX_ROUNDS,
             "behind": sum(bool(r["behind"]) for r in pre), "pending": pending,
-            "need": need, "needsYou": bool(need), "lastShipAt": ships[-1]["at"] if ships else None,
+            "need": need, "needsYou": bool(need), "lastShipAt": max((x["at"] for v in ships for x in v["sends"]), default=None),
         }
 
     def needs(self, s: dict | None = None) -> dict | None:
@@ -281,6 +294,8 @@ def directory(db: Session, cr: ChangeRequest, partners: Partners, f: dict) -> li
     q = _norm(f.get("q")).strip()
     show = f.get("show") or "new"
     want = set(f.get("ids") or []) if show == "selected" else None
+    from app.services.change_dispatch import kit_locked_partners
+    locked = kit_locked_partners(db, cr.id)
     out = []
     for p in partners.by_id.values():
         if p["status"] != "active" or (f.get("type") and p["type"] != f["type"]):
@@ -290,7 +305,7 @@ def directory(db: Session, cr: ChangeRequest, partners: Partners, f: dict) -> li
         a = rows.get(p["id"])
         st = _sval(a.status) if a else None
         row = {**p, "assigned": bool(a) and st != "withdrawn", "withdrawn": st == "withdrawn",
-               "onVersion": onv.get(p["id"])}
+               "onVersion": onv.get(p["id"]), "inCertification": p["id"] in locked}
         if want is not None:
             keep = p["id"] in want
         elif show == "new":

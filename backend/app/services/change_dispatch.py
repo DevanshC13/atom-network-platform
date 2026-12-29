@@ -35,7 +35,7 @@ from app.models.base import generate_uuid, utcnow
 from app.models.change_request import ChangeRequest
 from app.models.kit_publication import KitPublication
 from app.models.phase_c import (
-    A2ATaskType, AssignmentStatus, ChangePartnerAssignment, PartnerAgent,
+    A2AMessage, A2ATaskType, AssignmentStatus, ChangePartnerAssignment, PartnerAgent,
 )
 from app.models.product_kit import ProductKitDocument
 from app.models.tech_spec import TechSpec
@@ -835,7 +835,15 @@ async def dispatch_kit_to_partners(
             # PartnerAgent row already satisfies.
             notify_delivery_failure(db, message, partner, context="Product Kit dispatch")
 
-        if mode == "initial" and delivered:
+        if message.reference and user_id:
+            sent = db.get(A2AMessage, message.reference)
+            if sent is not None:
+                sent.sent_by_user_id = user_id
+                db.commit()
+
+        # A partner that had never received a kit now has one, whether it went
+        # out as a first send or as a revision.
+        if delivered and assignment.status == AssignmentStatus.ASSIGNED:
             set_status(
                 assignment, AssignmentStatus.RECEIVED, db,
                 actor_user_id=user_id,
@@ -843,23 +851,21 @@ async def dispatch_kit_to_partners(
             )
             db.commit()
 
-        # Start the 24h negotiation-round clock on delivery. The
-        # round number tracks the published version: v1 → round 1, v2 →
-        # round 2. v3 is the final kit, so no further round opens — the
-        # negotiation freezes after round 2. create_round_state is
-        # idempotent, so a later PROPOSAL_ACKNOWLEDGED won't double-create.
-        # Gated on delivery: no delivery, no clock.
+        # Start the 24h negotiation-round clock on delivery: each kit version
+        # gets its own window (the partner's next round number). v3 is the final
+        # kit, so no window opens for it — the negotiation freezes. A re-send of
+        # the same version, or a later PROPOSAL_ACKNOWLEDGED, finds the version's
+        # round and does not open another. Gated on delivery: no delivery, no clock.
         if delivered:
             from app.services.negotiation_extended import (
                 MAX_ROUNDS,
-                create_round_state,
+                open_version_round,
                 send_round_opened,
             )
-            round_number = cr.negotiation_version or 1
-            if round_number <= MAX_ROUNDS:
-                _state, _was_created = create_round_state(
-                    change_id, partner.id, round_number, db,
-                )
+            kit_version = cr.negotiation_version or 1
+            if kit_version <= MAX_ROUNDS:
+                _state, _was_created = open_version_round(change_id, partner.id, kit_version, db)
+                round_number = _state.round_number
                 db.commit()
                 # Only notify on a fresh round — a redispatch of the same
                 # version hits the idempotent branch and mustn't re-signal.
@@ -868,7 +874,7 @@ async def dispatch_kit_to_partners(
                 # partner PROPOSAL_ACKNOWLEDGED lands (idempotent — same
                 # round_number, won't re-fire).
                 if _was_created:
-                    _reason = "initial_ack" if round_number == 1 else "version_ship"
+                    _reason = "initial_ack" if kit_version == 1 else "version_ship"
                     try:
                         await send_round_opened(
                             change_request_id=change_id,
@@ -920,3 +926,13 @@ async def dispatch_kit_to_partners(
         "partners_skipped": skipped,
         "results": results,
     }
+
+
+def kit_locked_partners(db, change_id: str) -> set[str]:
+    """Partners whose kit version is settled: ready for certification or later, or with an attempt."""
+    from app.models.phase_c import AssignmentStatus as S, CertRun, ChangePartnerAssignment
+    after = {S.READY_FOR_CERTIFICATION, S.CERTIFYING, S.CERTIFIED, S.READY_FOR_PRODUCTION, S.IN_PRODUCTION}
+    out = {a.partner_id for a in db.query(ChangePartnerAssignment).filter(
+        ChangePartnerAssignment.change_request_id == change_id) if a.status in after}
+    out |= {pid for (pid,) in db.query(CertRun.partner_id).filter(CertRun.change_request_id == change_id)}
+    return out

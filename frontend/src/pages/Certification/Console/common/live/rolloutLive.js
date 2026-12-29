@@ -106,10 +106,13 @@ export async function startShip(crId, { partnerIds, version, docTypes }) {
   const results = res.results || []
   const failed = results.filter(x => !delivered(x))
     .map(x => ({ partnerId: x.partner_id, name: x.partner_name, orgId: '', status: 'failed', reason: failReason(x) }))
-  // ship-kit leaves a missing or inactive partner out of `results` (counted only in partners_skipped).
+  // ship-kit leaves a missing or inactive partner out of `results` (counted only in partners_skipped);
+  // new-version-and-ship also names the ones it held back and why.
+  const why = Object.fromEntries((res.skipped || []).map(x => [x.partner_id, x.reason]))
   const got = new Set(results.map(x => x.partner_id))
   const skipped = partnerIds.filter(pid => !got.has(pid))
-  skipped.forEach(pid => failed.push({ partnerId: pid, name: `Partner ${pid.slice(0, 8)}`, orgId: '', status: 'failed', reason: 'Partner not active, skipped' }))
+  skipped.forEach(pid => failed.push({ partnerId: pid, name: `Partner ${pid.slice(0, 8)}`, orgId: '', status: 'failed',
+    reason: why[pid] === 'in_certification' ? 'In certification — kit version is locked' : 'Partner not active, skipped' }))
   const total = results.length + skipped.length
   const id = `ship-${++jobSeq}`
   JOBS.set(id, { jobId: id, total, processed: total, done: true, version: res.negotiation_version || v, sent: results.filter(delivered).length, failed })

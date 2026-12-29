@@ -838,7 +838,6 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
     publication, and re-dispatches to active partners (who must re-accept).
     """
     from app.models.phase_c import ChangePartnerAssignment
-    from app.models.product_kit import ProductKitDocument, ProductKitDocType
     from app.services.change_dispatch import (
         build_kit_envelope, dispatch_kit_to_partners, snapshot_publication,
     )
@@ -847,6 +846,15 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
     cr = db.query(ChangeRequest).filter(ChangeRequest.id == change_id).first()
     if not cr:
         raise HTTPException(404, "Change not found")
+
+    # Kit versions are settled before certification: a partner already in it keeps its version.
+    from app.services.change_dispatch import kit_locked_partners
+    locked = kit_locked_partners(db, change_id)
+    targets = (body.partner_ids if body is not None and body.partner_ids is not None else
+               [a.partner_id for a in db.query(ChangePartnerAssignment).filter(
+                   ChangePartnerAssignment.change_request_id == change_id)])
+    if targets and all(pid in locked for pid in targets):
+        raise HTTPException(409, "Every chosen partner is already in certification — kit versions are settled before it starts")
 
     # 0. Consolidate the closing round's outcomes BEFORE bumping the version,
     #    then generate the partner-facing change summary.
@@ -875,19 +883,13 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
     new_ver = create_new_version(change_id, db)
 
     # 2. Clone the latest kit docs as new version rows tagged with the bumped
-    #    negotiation_version. Content is carried forward unchanged until the real
-    #    regeneration pipeline lands. Binary paths intentionally null — the
-    #    partner re-renders from the markdown.
+    #    negotiation_version. Everything is carried forward unchanged until the
+    #    real regeneration pipeline lands — including the files: an uploaded
+    #    document or a ship-time override has no markdown to re-render from, so
+    #    dropping its paths sent the new version out empty.
     cloned = 0
     for doc in latest_kit_docs(db, change_id):
-        db.add(ProductKitDocument(
-            change_request_id=change_id,
-            doc_type=doc.doc_type if isinstance(doc.doc_type, ProductKitDocType)
-                     else ProductKitDocType(doc.doc_type),
-            content=(doc.content or ""),
-            version=doc.version + 1,
-            negotiation_version=new_ver,
-        ))
+        db.add(_clone_doc(doc, new_ver))
         cloned += 1
     db.commit()
     db.refresh(cr)
@@ -907,10 +909,14 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
     if body is not None and body.include_doc_types is not None:
         keep = set(body.include_doc_types)
         envelope = {**envelope, "documents": [d for d in envelope.get("documents", []) if d.get("doc_type") in keep]}
+    skipped = [{"partner_id": pid, "reason": "in_certification"} for pid in dict.fromkeys(targets) if pid in locked]
+    assignments = [a for a in assignments if a.partner_id not in locked]
     if body is None or body.partner_ids is None:
         dispatch = await dispatch_kit_to_partners(cr, envelope, assignments, db, user_id, mode="revision")
     else:
-        dispatch = await _ship_new_version_to(cr, envelope, assignments, body.partner_ids, db, user_id)
+        dispatch = await _ship_new_version_to(cr, envelope, assignments,
+                                              [p for p in body.partner_ids if p not in locked], db, user_id)
+    dispatch["partners_skipped"] += len(skipped)
 
     # Fan the round_closed(superseded_by_version) notices AFTER dispatch so the
     # partner receives them alongside the new change_communication — the pair
@@ -924,7 +930,21 @@ async def new_version_and_ship(change_id: str, db: DbDep, current_user: CurrentU
         "docs_cloned": cloned,
         "change_summary": change_summary,
         **dispatch,
+        "skipped": skipped,
     }
+
+
+_NOT_CLONED = {"id", "created_at", "updated_at", "version", "negotiation_version"}
+
+
+def _clone_doc(doc, new_ver: int):
+    """A copy of a kit document as the next version: every stored field, files included."""
+    from sqlalchemy import inspect as sa_inspect
+
+    from app.models.product_kit import ProductKitDocument
+    fields = {a.key: getattr(doc, a.key) for a in sa_inspect(ProductKitDocument).column_attrs
+              if a.key not in _NOT_CLONED}
+    return ProductKitDocument(**fields, version=doc.version + 1, negotiation_version=new_ver)
 
 
 async def _ship_new_version_to(cr, envelope, assignments, partner_ids, db, user_id) -> dict:

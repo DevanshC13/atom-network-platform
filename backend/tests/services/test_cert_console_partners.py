@@ -28,8 +28,9 @@ def db():
     from app.core.database import Base
     from app.models.change_request import ChangeRequest
     from app.models.user import User
+    from app.models.eval_verdict import EvalVerdict
     from app.models.phase_c import (
-        A2AMessage, Blocker, ChangePartnerAssignment, CounterProposal, NegotiationCluster,
+        A2AMessage, Blocker, CertRun, ChangePartnerAssignment, CounterProposal, NegotiationCluster,
         NegotiationClusterMember, NegotiationMessage, NegotiationRoundState, NegotiationThread,
         PartnerAgent,
     )
@@ -38,7 +39,7 @@ def db():
     Base.metadata.create_all(engine, tables=[t.__table__ for t in (
         ChangeRequest, PartnerAgent, ChangePartnerAssignment, A2AMessage, Blocker, CounterProposal,
         NegotiationCluster, NegotiationClusterMember, NegotiationRoundState, NegotiationThread,
-        NegotiationMessage, User,
+        NegotiationMessage, User, EvalVerdict, CertRun,
     )])
     s = sessionmaker(bind=engine)()
     s.add(ChangeRequest(id=CID, initial_prompt="x", title="Escalation API", created_by="u1", negotiation_version=2))

@@ -85,7 +85,8 @@ def rollout_manifest(change_id: str, db: DbDep, user: CurrentUser, version: int 
     from app.services.change_dispatch import published_envelope
     r = _rollout(db, change_id)
     v = version or r.version
-    out = {"version": v, "latest": r.version, "whatChanged": rp.what_changed(r, v), "evalPassed": None,
+    out = {"version": v, "latest": r.version, "whatChanged": rp.what_changed(r, v),
+           "evalPassed": rp.kit_eval_passed(db, change_id),
            "unavailable": None}
     if v >= r.version:
         return {**out, "items": get_ship_manifest(change_id, db, user)["items"]}

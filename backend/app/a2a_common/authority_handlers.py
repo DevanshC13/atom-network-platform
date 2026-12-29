@@ -413,18 +413,17 @@ async def process_proposal_acknowledged(
 
     message.status = "completed"
 
-    # A round IS the current kit version's 24h window (round N == v(N)) — the
-    # window opens when the partner receives/acknowledges that version's kit.
+    # The current kit version's 24h window — it opens when the partner
+    # receives/acknowledges that version's kit, once per version.
     _round_was_created = False
     _round_number = 1
     try:
-        from app.services.negotiation_extended import create_round_state
+        from app.services.negotiation_extended import open_version_round
         from app.models.change_request import ChangeRequest as _CR
         _ch = db.get(_CR, change_id)
-        _round_number = (getattr(_ch, "negotiation_version", 1) or 1) if _ch else 1
-        _state, _round_was_created = create_round_state(
-            change_id, partner_id, round_number=_round_number, db=db,
-        )
+        _version = (getattr(_ch, "negotiation_version", 1) or 1) if _ch else 1
+        _state, _round_was_created = open_version_round(change_id, partner_id, _version, db)
+        _round_number = _state.round_number
     except Exception:
         logger.exception("Failed to create round state for change=%s partner=%s — continuing", change_id, partner_id)
 

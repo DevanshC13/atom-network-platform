@@ -216,10 +216,12 @@ function WhoStep({ crId, version, latestShipped, sel, add, remove, clear }) {
   })
   const reset = (fn) => (v) => { fn(v); setPage(1) }
   const rows = list.data?.items || []
-  const tickable = rows.filter(x => !x.withdrawn)
+  // Kit versions are settled before certification: a partner in it can't get a new one.
+  const locked = (x) => x.withdrawn || (version > latestShipped && x.inCertification)
+  const tickable = rows.filter(x => !locked(x))
   const pageAll = tickable.length > 0 && tickable.every(x => picked.has(x.id))
   const togglePage = () => (pageAll ? remove(tickable.map(x => x.id)) : add(tickable.map(x => x.id)))
-  const toggle = (x) => { if (x.withdrawn) return; if (picked.has(x.id)) remove([x.id]); else add([x.id]) }
+  const toggle = (x) => { if (locked(x)) return; if (picked.has(x.id)) remove([x.id]); else add([x.id]) }
   const total = list.data?.total || 0
   const showTickAll = total > rows.length && !(pageAll && sel.ids.length >= total)
 
@@ -256,8 +258,12 @@ function WhoStep({ crId, version, latestShipped, sel, add, remove, clear }) {
           emptyTitle={source === 'new' && !q && !type ? 'Every active partner is already on this change' : 'No partner matches'}
           columns={[
             { key: 'pick', width: 36, label: <input type="checkbox" aria-label="Tick this page" style={check} checked={pageAll} disabled={!tickable.length} onChange={togglePage} />,
-              render: x => <input type="checkbox" aria-label={`Tick ${x.name}`} style={check} disabled={x.withdrawn} checked={picked.has(x.id)} onChange={() => toggle(x)} onClick={e => e.stopPropagation()} /> },
-            { key: 'name', label: 'Partner', render: x => <span><b>{x.name}</b> <span className="id-mono" style={{ ...muted, fontSize: 11 }}>{x.orgId}</span></span> },
+              render: x => <input type="checkbox" aria-label={`Tick ${x.name}`} style={check} disabled={locked(x)} checked={picked.has(x.id)} onChange={() => toggle(x)} onClick={e => e.stopPropagation()} /> },
+            { key: 'name', label: 'Partner', render: x => (
+              <span><b>{x.name}</b> <span className="id-mono" style={{ ...muted, fontSize: 11 }}>{x.orgId}</span>
+                {version > latestShipped && x.inCertification && <span style={{ ...muted, fontSize: 11 }}> · in certification, kit locked</span>}
+                {x.endpoint === false && <span style={{ color: C.amber, fontSize: 11 }}> · no endpoint, can’t receive</span>}
+              </span>) },
             { key: 'type', label: 'Type', width: 64, render: x => <span style={muted}>{PARTNER_TYPE[x.type]}</span> },
             ...(source === 'behind' ? [{ key: 'v', label: 'Has', width: 80, render: x => <span style={muted}>{x.onVersion ? `v${x.onVersion}` : 'Not sent'}</span> }] : []),
           ]} />
