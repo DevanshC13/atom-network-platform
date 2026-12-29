@@ -349,3 +349,108 @@ def test_continue_round_closes_only_structured_partner_counters(db, sent):
                            justification="One week", negotiation_round=1, payload={"in_response_to": "x"}))
     db.commit()
     assert [c.id for c in structured_partner_asks(CID, db)] == ["form-1"]
+
+
+def _questions(db, pid=P1):
+    return {x["id"]: x["question"] for x in _pair(db, pid).messages() if x.get("question")}
+
+
+def _waiting_on_you(db):
+    from app.models.change_request import ChangeRequest
+    from app.services import cert_console_rollout as ro
+    return ro.tally(ro.Negotiation(db, db.get(ChangeRequest, CID)))["counts"]["waitingOnYou"]
+
+
+def test_a_declined_counter_offer_is_the_authoritys_to_decide_again(db, sent):
+    from app.models.phase_c import CounterProposal
+    _question(db, P1, "c1", "Go live later")
+    _decide(db, "q:general:c1", "counter", "One week")
+    assert not _questions(db)["q:general:c1"]["declined"]
+    db.query(CounterProposal).filter_by(originator="npci").one().status = "rejected"
+    db.commit()
+    q = _questions(db)["q:general:c1"]
+    assert q["declined"] and q["decidable"] and "declined by the partner" in q["decided"]
+    assert _waiting_on_you(db) == 1
+    _decide(db, "q:general:c1", "counter", "Ten days, then")
+    assert [m.payload.get("decision") for m in sent] == ["COUNTER", "COUNTER"]
+    # The new offer is open: the earlier refusal no longer makes the ask the authority's.
+    q = _questions(db)["q:general:c1"]
+    assert not q["declined"] and not q["decidable"]
+    assert _waiting_on_you(db) == 0
+
+
+def test_a_declined_offer_cannot_be_decided_after_the_freeze(db, sent):
+    from app.models.change_request import ChangeRequest
+    from app.models.phase_c import CounterProposal
+    _question(db, P1, "c1", "Go live later")
+    _decide(db, "q:general:c1", "counter", "One week")
+    db.query(CounterProposal).filter_by(originator="npci").one().status = "rejected"
+    db.get(ChangeRequest, CID).negotiation_frozen_at = datetime.now(timezone.utc)
+    db.commit()
+    q = _questions(db)["q:general:c1"]
+    assert not q["declined"] and not q["decidable"]
+    assert _waiting_on_you(db) == 0
+
+
+def test_a_repeat_settled_with_its_original_says_so_and_a_later_round_links_back(db, sent):
+    _question(db, P1, "c1", "Relax the callback")
+    _question(db, P1, "c2", "relax the callback", at=3)
+    _question(db, P1, "c3", "Relax the callback", at=4, rnd=2)
+    _decide(db, "q:general:c1", "reject", "No")
+    qs = _questions(db)
+    assert qs["q:general:c2"]["repeatOf"] == "q:general:c1" and qs["q:general:c2"]["decided"] == "Not accepted"
+    assert qs["q:general:c3"]["askedBefore"] == "q:general:c1" and qs["q:general:c3"]["decidable"]
+    assert qs["q:general:c1"]["askedBefore"] is None
+
+
+def test_a_request_card_after_the_freeze_can_be_answered_with_a_note(db, sent):
+    from app.models.change_request import ChangeRequest
+    from app.models.phase_c import CounterProposal, NegotiationMessage
+    from app.services import cert_console_conv as cv
+    from app.services.negotiation_service import get_or_create_thread
+    db.add(CounterProposal(id="cp-form", change_request_id=CID, partner_id=P1, assignment_id=f"a-{P1}",
+                           counter_proposal_id="counter-form", status="open", originator="partner",
+                           justification="Timeline: +2 weeks", payload={"counter_proposal_id": "counter-form"},
+                           created_at=T0 + timedelta(minutes=5)))
+    t = get_or_create_thread(db, CID, P1, "general")
+    db.add(NegotiationMessage(thread_id=t.id, role="partner", content="Timeline: +2 weeks", counter_proposal_id="cp-form",
+                              created_at=T0 + timedelta(minutes=5)))
+    db.commit()
+    card = next(x for x in _pair(db).messages() if x.get("card"))
+    with pytest.raises(cv.Refused):
+        cv.reply_plan(_pair(db), "negotiation", card["id"])
+    db.get(ChangeRequest, CID).negotiation_frozen_at = datetime.now(timezone.utc)
+    db.commit()
+    assert cv.reply_plan(_pair(db), "negotiation", card["id"])["note"] is True
+
+
+def test_decisions_link_to_their_message_and_groups_count_banks(db, sent):
+    from app.models.change_request import ChangeRequest
+    from app.services import cert_console_rollout as ro
+    _question(db, P1, "c1", "Go live later")
+    _decide(db, "q:general:c1", "accept", "Fine")
+    [d] = ro.tally(ro.Negotiation(db, db.get(ChangeRequest, CID)))["decided"]
+    assert d["msgId"] == "q:general:c1"
+    assert any(x["id"] == d["msgId"] for x in _pair(db).messages())
+
+
+def test_the_conversation_links_to_the_latest_attempt(db, sent):
+    from app.models.phase_c import CertRun
+    CertRun.__table__.create(db.get_bind(), checkfirst=True)
+    assert _pair(db).conversation()["cflowId"] is None
+    for n, flow in ((1, "flow-a"), (2, "flow-b")):
+        db.add(CertRun(id=f"r{n}", change_request_id=CID, partner_id=P1, run_number=n, cflow_id=flow, status="completed"))
+    db.commit()
+    assert _pair(db).conversation()["cflowId"] == "flow-b"
+
+
+def test_conversations_filter_on_the_same_partner_types_as_the_rest_of_the_console(db, sent):
+    from app.models.phase_c import PartnerAgent
+    from app.services import cert_console_conv as cv
+    db.get(PartnerAgent, P1).partner_type = ["issuer_bank"]
+    db.get(PartnerAgent, P2).partner_type = ["payment_service_provider"]
+    db.commit()
+    _question(db, P1, "c1", "Go live later")
+    _question(db, P2, "c2", "Go live later")
+    assert [r["bankId"] for r in cv.list_conversations(db, [CID], {"ptype": "bank"})["items"]] == [P1]
+    assert [r["bankId"] for r in cv.list_conversations(db, [CID], {"ptype": "psp"})["items"]] == [P2]

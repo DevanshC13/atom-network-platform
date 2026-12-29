@@ -51,7 +51,8 @@ const tolKey = new Map() // rule id → its tolerance key, so updateRule can wri
 
 function toRule(r) {
   const cfg = r.tolerance_config || {}
-  const key = Object.keys(TOL_UNIT).find(k => k in cfg)
+  // An optional rule always has a tolerance to edit; one never set starts at 0 %.
+  const key = Object.keys(TOL_UNIT).find(k => k in cfg) || (r.is_mandatory ? null : 'percent_change')
   if (key) tolKey.set(r.id, key)
   return {
     id: r.id, text: r.label, mandatory: !!r.is_mandatory, why: r.ai_rationale || r.description || null,

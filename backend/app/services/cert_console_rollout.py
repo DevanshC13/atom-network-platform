@@ -246,6 +246,8 @@ class Negotiation:
                 "topic": (cp.justification or "Request")[:160], "verdict": verdict, "note": cp.resolution_text,
                 "by": names.get(cp.resolved_by or "", "Authority"), "at": _iso(cp.resolved_at),
                 "fromChat": is_chat_shadow(cp), "partnerAnswer": partner_answer,
+                "msgId": (f"q:general:{(cp.payload or {}).get('query_id')}"
+                          if is_chat_shadow(cp) and isinstance(cp.payload, dict) and cp.payload.get("query_id") else None),
                 # Counter-offered terms count once the partner has not declined them.
                 "intoKit": verdict == "accept" or (verdict == "modify" and partner_answer != "declined"),
             })
@@ -260,6 +262,16 @@ class Negotiation:
             self._decided_chat = set(self.db.scalars(select(NegotiationMessage.counter_proposal_id).where(
                 NegotiationMessage.event_kind == "resolution", NegotiationMessage.counter_proposal_id.in_(shadows))))                 if shadows else set()
         return self._decided_chat
+
+    def declined_offers(self) -> int:
+        """Counter-offers the partner declined whose ask has not been settled again."""
+        asks = {cp.counter_proposal_id: cp for cp in self.all_cps if cp.originator != ORIGINATOR_AUTHORITY}
+        latest: dict[str, CounterProposal] = {}  # ask → the latest offer made on it
+        for cp in sorted(self.all_cps, key=lambda c: c.created_at):
+            if cp.originator == ORIGINATOR_AUTHORITY and isinstance(cp.payload, dict) and cp.payload.get("in_response_to"):
+                latest[cp.payload["in_response_to"]] = cp
+        return sum(1 for ask, cp in latest.items() if _sval(cp.status) == "rejected"
+                   and _sval(getattr(asks.get(ask), "status", None)) == "countered_back")
 
     def waiting_on_partners(self) -> list[dict]:
         """The authority's counter-offers a partner has not answered yet, soonest deadline first."""
@@ -308,17 +320,19 @@ def tally(n: Negotiation) -> dict:
     for d in decided:
         if d["group"]:
             g = groups.setdefault(d["group"], {"key": d["group"], "topic": d["groupTopic"] or d["topic"],
-                                               "verdicts": defaultdict(int), "rows": []})
-            g["verdicts"][d["verdict"]] += 1
+                                               "verdicts": defaultdict(set), "rows": []})
+            g["verdicts"][d["verdict"]].add(d["bank"]["id"])  # banks, not rows: one bank can ask twice
             g["rows"].append(d)
     open_items = n.open_items()
     waiting = n.waiting_on_partners()
     return {
         "version": n.version, "stage": stage,
-        "counts": {"waitingOnYou": sum(x["count"] for x in open_items), "waitingOnPartners": len(waiting),
+        "counts": {"waitingOnYou": sum(x["count"] for x in open_items) + (0 if stage == "frozen" else n.declined_offers()),
+                   "waitingOnPartners": len(waiting),
                    "decided": len(decided)},
         "decided": decided, "waitingOnPartners": waiting,
-        "groups": [{**g, "verdicts": dict(g["verdicts"])} for g in groups.values() if len(g["rows"]) > 1],
+        "groups": [{**g, "verdicts": {k: len(v) for k, v in g["verdicts"].items()}}
+                   for g in groups.values() if len(g["rows"]) > 1],
         "auto": [] if stage == "not_shipped" else n.auto(),
         "next": [] if stage in ("not_shipped", "frozen") else n.kit_changes(),
     }

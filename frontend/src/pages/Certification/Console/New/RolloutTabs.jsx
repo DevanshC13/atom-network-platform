@@ -12,7 +12,7 @@ import { useQuery, useMutation, useQueryClient } from '@tanstack/react-query'
 import { ChevronDown, ChevronRight, Info } from 'lucide-react'
 import { getDecisions, getKitOverview, getRules, updateRule, deleteRule, addRule, generateRules } from '../common/rolloutApi'
 import DataTable from '../../../../components/cert/DataTable'
-import { Btn, Empty, Input, PreviewData } from '../common/ui'
+import { Btn, Empty, Input } from '../common/ui'
 import { LIVE } from '../common/source'
 import { fmtDay } from '../common/theme'
 import { LinkBtn, MoreMenu, Segmented } from './rolloutBits'
@@ -74,7 +74,7 @@ function DecisionsView({ r, onOpenBank }) {
   const { counts, decided, waitingOnPartners, groups, auto, next } = q.data
   const grouped = new Set(groups.flatMap(g => g.rows.map(d => d.key)))
   const single = decided.filter(d => !grouped.has(d.key))
-  const open = (d) => onOpenBank(d.bank.id)
+  const open = (d) => onOpenBank(d.bank.id, d.msgId)
   const decisionRow = (d, last, inGroup) => (
     <button key={d.key} onClick={() => open(d)} title="Open the conversation" style={{ ...rowBtn(), ...rowLine(last) }}>
       <span style={{ fontWeight: inGroup ? 500 : 600 }}>{inGroup ? d.bank.name : d.topic}</span>
@@ -185,9 +185,8 @@ function RulesView({ r }) {
         Requests against a mandatory requirement are suggested Reject. For an optional one, a request inside the tolerance is suggested Accept and one beyond it a counter-offer at the limit.
       </div>
       {LIVE && (
-        <div role="note" style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 12, color: 'var(--text-secondary)' }}>
-          <PreviewData />
-          <span>Your edits are saved, but in live they don’t change the suggestions yet — those come from the AI recommendation stored when the requests were grouped.</span>
+        <div role="note" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+          Partner requests that arrive after an edit are checked against these rules and can be accepted or rejected automatically. Requests already grouped keep the recommendation they were given.
         </div>
       )}
       <div style={box}>

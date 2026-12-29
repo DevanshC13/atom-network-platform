@@ -18,7 +18,7 @@ import { ago, C } from './theme'
 import { plural } from './glossary'
 import { useRole } from './role'
 
-const FETCH = 1000
+const FETCH = 100 // the API caps a page at 100
 
 async function listAll(f) {
   const first = await listConversations({ ...f, page: 1, pageSize: FETCH })

@@ -15,7 +15,9 @@ the reply themselves.
 """
 from __future__ import annotations
 
+import asyncio
 import logging
+import re
 
 import anthropic
 import httpx
@@ -47,6 +49,8 @@ TOP_K = 8
 # scored 0.69 and above, unrelated questions 0.55 and below. Recalibrate with another embedder.
 MIN_SIMILARITY = 0.6
 MAX_SUGGESTIONS = 3
+KIT_PASSAGES = 3        # kit paragraphs and earlier decisions that share the message's terms
+TIMEOUT_S = 120         # a person is waiting on the button; past this, they write the reply themselves
 EXCERPT_CHARS = 320
 CONTEXT_LINES = 6
 
@@ -99,8 +103,50 @@ def searched(db: Session, cr_id: str, partner_name: str) -> str:
         active, KnowledgeDocument.partner_id.is_(None), KnowledgeDocument.change_request_id.is_(None))) or 0
     change = db.scalar(select(func.count()).where(
         active, KnowledgeDocument.partner_id.is_(None), KnowledgeDocument.change_request_id == cr_id)) or 0
-    return (f"this change’s documents ({change}), the earlier conversation with {partner_name}, "
+    return (f"the kit you sent, decisions already made, this change’s documents ({change}), the earlier conversation with {partner_name}, "
             f"and the shared knowledge base ({shared} document{'' if shared == 1 else 's'})")
+
+
+def _terms(text: str) -> set[str]:
+    return {w for w in re.findall(r"[a-z0-9_]+", text.lower()) if len(w) >= 5}
+
+
+def kit_passages(db: Session, cr_id: str, message: str) -> list[tuple[dict, str]]:
+    """The current kit's paragraphs and the decisions already sent on this change that share at
+    least two terms with the message. The kit is not in the retrieval index, so without these
+    a suggestion could never rest on what the partner was actually sent."""
+    from app.models.change_request import ChangeRequest
+    from app.models.phase_c import CounterProposal, CounterProposalStatus
+    from app.models.product_kit import ProductKitDocument
+    want = _terms(message)
+    if not want:
+        return []
+    cr = db.get(ChangeRequest, cr_id)
+    version = (cr.negotiation_version if cr is not None else None) or 1
+    scored = []
+    for doc in db.scalars(select(ProductKitDocument).where(
+            ProductKitDocument.change_request_id == cr_id, ProductKitDocument.negotiation_version == version,
+            ProductKitDocument.content.is_not(None))):
+        label = doc.doc_type.value.replace("_", " ").capitalize()
+        for para in re.split(r"\n\s*\n", doc.content or ""):
+            hits = len(want & _terms(para))
+            if hits >= 2 and len(para.strip()) >= 40:
+                scored.append((hits, {"label": label, "where": f"Kit v{version}", "id": f"kit:{doc.id}"}, para.strip()))
+    settled = (CounterProposalStatus.ACCEPTED, CounterProposalStatus.REJECTED, CounterProposalStatus.COUNTERED_BACK)
+    for cp in db.scalars(select(CounterProposal).where(
+            CounterProposal.change_request_id == cr_id, CounterProposal.status.in_(settled),
+            CounterProposal.resolution_text.is_not(None))):
+        text = f"Request: {cp.justification or ''}\nDecision ({cp.status.value}): {cp.resolution_text}"
+        hits = len(want & _terms(text))
+        if hits >= 2:
+            scored.append((hits, {"label": "Earlier decision", "where": "This change", "id": f"cp:{cp.id}"}, text))
+    scored.sort(key=lambda x: -x[0])
+    out = []
+    for _, src, text in scored[:KIT_PASSAGES]:
+        flat = " ".join(text.split())
+        out.append(({**src, "excerpt": flat if len(flat) <= EXCERPT_CHARS else flat[:EXCERPT_CHARS].rstrip() + "…"},
+                    text))
+    return out
 
 
 def _validate(raw: dict | None, n_sources: int) -> list[dict]:
@@ -147,13 +193,15 @@ async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str
     asked = _plain(message)
     rows = [r for r in retrieve(message, db, top_k=TOP_K * 2, scope=RetrievalScope(cr_id, partner_id))
             if r.get("source_file") != own and _plain(_body(r.get("content") or "")) != asked and _relevant(r)][:TOP_K]
-    if not rows:
+    kit = kit_passages(db, cr_id, message)
+    if not rows and not kit:
         return {"notFound": True, "searched": covered, "suggestions": []}
-    sources = _describe(db, rows, cr_id, partner_id)
+    sources = [s for s, _ in kit] + _describe(db, rows, cr_id, partner_id)
+    texts = [t for _, t in kit] + [r.get("content") or "" for r in rows]
 
     passages = "\n\n".join(
-        f"[{i}] {s['label']} ({s['where']})\n" + wrap_untrusted(r.get("content") or "", f"PASSAGE_{i}", max_chars=2500)
-        for i, (s, r) in enumerate(zip(sources, rows), start=1))
+        f"[{i}] {s['label']} ({s['where']})\n" + wrap_untrusted(t, f"PASSAGE_{i}", max_chars=2500)
+        for i, (s, t) in enumerate(zip(sources, texts), start=1))
     recent = "\n".join(f"{'Partner' if c['from'] == 'bank' else 'Authority'}: {c['text']}"
                        for c in context[-CONTEXT_LINES:])
     user = (f"Recent conversation:\n{wrap_untrusted(recent or '(none)', 'CONVERSATION', max_chars=4000)}\n\n"
@@ -164,9 +212,13 @@ async def suggest(db: Session, *, cr_id: str, partner_id: str, partner_name: str
     # Repeated last: small models drop the system prompt's output format once the prompt is long.
     user += '\n\nAnswer with the JSON object only: {"not_found": ..., "suggestions": [{"text": ..., "sources": [...]}]}'
     try:
-        raw = await call_llm_structured(
+        raw = await asyncio.wait_for(call_llm_structured(
             load_prompt("agents/reply_suggester/system.md") + "\n\n" + ANTI_INJECTION_CLAUSE, user,
-            schema=_SCHEMA, agent_name="reply_suggester", tool_name="record_suggestions", max_tokens=2000)
+            schema=_SCHEMA, agent_name="reply_suggester", tool_name="record_suggestions", max_tokens=2000),
+            TIMEOUT_S)
+    except TimeoutError:
+        raise SuggestionsUnavailable(f"No suggestions after {TIMEOUT_S} seconds — write this reply yourself, "
+                                     "or try again later.") from None
     except _MODEL_FAILURES as e:
         logger.warning("reply_suggester: model call failed (%s): %s", classify_exception(e).value, type(e).__name__)
         raise SuggestionsUnavailable("Reply suggestions are unavailable right now: "

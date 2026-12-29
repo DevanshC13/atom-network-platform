@@ -100,7 +100,7 @@ function A2ARow({ m, domId, first, open, flash, onToggle }) {
   )
 }
 
-export default function Conversation({ id, initialFilter = 'all', height = 480, onDecide }) {
+export default function Conversation({ id, initialFilter = 'all', height = 480, onDecide, focus }) {
   const qc = useQueryClient()
   const { canOperate, who } = useRole()
   const [view, setView] = useState('chat') // 'chat' (people) | 'a2a' (the agents' signed exchange, read-only)
@@ -117,6 +117,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   const [typing, setTyping] = useState(null) // full text being typed in
   const [payload, setPayload] = useState(null) // agent message id whose payload is open
   const [sentTo, setSentTo] = useState(null) // channel of the message just sent, for the composer's confirmation
+  const [wantSugg, setWantSugg] = useState(null) // suggestions are a paid model call: only on request
   const [asNote, setAsNote] = useState(null) // id of the suggested-reply target the user chose to send a note past
   const [decision, setDecision] = useState(null) // reply | accept | counter | reject, for the message being answered
   const [resolving, setResolving] = useState(null) // the blocker card whose "Mark resolved" dialog is open
@@ -172,7 +173,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
   const openQuestion = [...chatMsgs].reverse().find(m => m.question?.open)
   const autoTarget = openQuestion || (lastBank && (lastBank.card?.type !== 'request' || lastBank.card.open) && !answered.has(lastBank.id) && bankLast ? lastBank : null)
   const target = view !== 'chat' ? null : reply?.from === 'bank' && !reply.agent ? reply : !reply ? autoTarget : null
-  const sugg = useQuery({ queryKey: ['conv', 'sugg', id, target?.id, regen], queryFn: () => suggestReplies(id, target.id, regen), enabled: !!target && canOperate, staleTime: Infinity })
+  const sugg = useQuery({ queryKey: ['conv', 'sugg', id, target?.id, regen], queryFn: () => suggestReplies(id, target.id, regen), enabled: !!target && canOperate && wantSugg === target.id, staleTime: Infinity })
   // Text typed while suggested replies for a message are shown answers that message — the same
   // replyTo picking a suggestion sets. "Send as a note instead" opts out for this target.
   const implicit = !replyTo && target && asNote !== target.id ? target : null
@@ -255,6 +256,13 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
     }, 30)
   }
   const startReply = (m) => { setReplyTo(m.id); setChannel(null); box.current?.focus() }
+  // Opened from a link to one message (Decisions): scroll to it and highlight it, once.
+  const focused = useRef(null)
+  const jumpTo = useRef(jump)
+  useEffect(() => { jumpTo.current = jump })
+  useEffect(() => {
+    if (focus && byId[focus] && focused.current !== focus) { focused.current = focus; jumpTo.current(focus) }
+  }, [focus, byId])
 
   if (conv.error) return <div style={{ fontSize: 12, ...muted }}>{conv.error.message}</div>
   if (!data) return <span className="skeleton" style={{ width: '50%', height: 14 }} />
@@ -324,7 +332,9 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
                 {onDecide && m.card.type === 'request' && !m.card.open && <ArrowLink onClick={() => onDecide(data.crId)}>See in Decisions</ArrowLink>}
               </div>
             )}
-            {m.question?.decided && <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>Decision sent · {m.question.decided}</div>}
+            {m.question?.declined && <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 600, color: C.amber }}>{m.question.decided}</div>}
+            {m.question?.decided && !m.question.declined && <div style={{ marginTop: 6, fontSize: 11.5, fontWeight: 600, color: 'var(--text-secondary)' }}>Decision sent · {m.question.decided}</div>}
+            {m.question?.askedBefore && <div style={{ marginTop: 4, fontSize: 11.5, ...muted }}>Asked before — <button onClick={() => jump(m.question.askedBefore)} style={{ ...actBtn, fontSize: 11.5, textDecoration: 'underline' }}>see the earlier message and its answer</button></div>}
             {m.question?.asked > 1 && <div style={{ marginTop: 4, fontSize: 11.5, ...muted }}>Asked {m.question.asked}× this round — deciding this one settles all of them</div>}
             {m.question?.repeatOf && <div style={{ marginTop: 4, fontSize: 11.5, ...muted }}>Same as <button onClick={() => jump(m.question.repeatOf)} style={{ ...actBtn, fontSize: 11.5, textDecoration: 'underline' }}>an earlier message</button> — settled together with it</div>}
             {m.hints?.length > 0 && (
@@ -373,7 +383,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
       </div>
       ) : <span style={{ fontSize: 11.5, ...muted }}>The signed agent-to-agent exchange for this certification — sent by the platform, read-only.</span>}
       {/* Hidden in live until it's decided how the marker is stored (today it would enter the negotiation AI's history). */}
-      {!LIVE && view === 'chat' && canOperate && bankLast && !openN && (
+      {view === 'chat' && canOperate && bankLast && !openN && (
         <Btn size="sm" icon={Check} style={{ marginLeft: 'auto' }} disabled={handled.isPending} onClick={() => handled.mutate()}
           title="The bank’s last message needs no answer. Clears “Reply needed” — nothing is sent to the bank.">Mark as handled</Btn>
       )}
@@ -413,6 +423,7 @@ export default function Conversation({ id, initialFilter = 'all', height = 480, 
               <div style={{ display: 'flex', gap: 8, alignItems: 'center', fontSize: 11.5, ...muted }}>
                 <Sparkles size={12} style={{ color: 'var(--accent)' }} />
                 <span>Suggested replies{!reply ? <> to “{clip(target.text, 60)}”</> : ''}</span>
+                {wantSugg !== target.id && <button onClick={() => setWantSugg(target.id)} style={{ ...actBtn, marginLeft: 'auto' }}><Sparkles size={11} />Suggest replies</button>}
                 {sugg.data && !sugg.data.notFound && <button onClick={() => { setRegen(n => n + 1); setSource(null) }} disabled={sugg.isFetching} style={{ ...actBtn, marginLeft: 'auto' }}><RefreshCw size={11} />Regenerate</button>}
               </div>
               {sugg.isFetching && <div style={{ fontSize: 12, ...muted }}>Searching the change’s kit, BRD, decisions and the knowledge base…</div>}

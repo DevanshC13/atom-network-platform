@@ -136,8 +136,16 @@ class Pair:
         shadow_q_by_cpid = {c.counter_proposal_id: (c.payload or {}).get("query_id") for c in shadows.values()}
         offer_q = {c.id: shadow_q_by_cpid.get((c.payload or {}).get("in_response_to"))
                    for c in self.cps.values() if c.originator == ORIGINATOR_AUTHORITY and isinstance(c.payload, dict)}
+        # Questions whose counter-offer the partner declined: the ask is the authority's to settle again.
+        # Only the latest offer counts: once countered again, an earlier refusal is history.
+        latest_offer: dict[str, CounterProposal] = {}
+        for c in sorted((c for c in self.cps.values() if offer_q.get(c.id)), key=lambda c: c.created_at):
+            latest_offer[offer_q[c.id]] = c
+        declined_q = {q for q, c in latest_offer.items() if ro._sval(c.status) == "rejected"}
         from app.services.cert_console_decide import norm
         first_ask: dict[tuple, str] = {}   # (normalised text, round) → shown id of the partner's first open copy
+        first_any: dict[tuple, tuple] = {}  # (normalised text, round) → (shown id, decided?) of the first copy
+        first_text: dict[str, str] = {}    # normalised text → shown id of the first copy, any round
         # Authority rows carry no link to the A2A task they went out as; pair them by text, in order.
         sent: dict[str, list[A2AMessage]] = {}
         for a in self.a2a:
@@ -191,16 +199,31 @@ class Pair:
                     shadow = shadow_of_q.get(m.correlation_id)
                     st = ro._sval(shadow.status) if shadow is not None else None
                     shown_id = f"q:{channel}:{m.correlation_id}"
-                    ask = (norm(shadow.justification), shadow.negotiation_round) if st == "open" else None
-                    repeat_of = first_ask.get(ask) if ask and ask[0] else None
-                    if ask and ask[0] and not repeat_of:
+                    text_key = norm(shadow.justification) if shadow is not None else ""
+                    same = (text_key, shadow.negotiation_round) if text_key else None
+                    ask = same if st == "open" else None
+                    repeat_of = first_ask.get(ask) if ask else None
+                    if ask and not repeat_of:
                         first_ask[ask] = shown_id
                     decided = st in DECIDED and shadow.id in self.neg.decided_chat_copies()
+                    # A copy settled together with a decided earlier one says so, instead of showing no status.
+                    first = first_any.get(same) if same and st != "open" else None
+                    settled_with = first[0] if first and first[1] and st in DECIDED else None
+                    if same:
+                        first_any.setdefault(same, (shown_id, decided))
+                    asked_before = first_text.get(text_key) if text_key and first_text.get(text_key) not in (
+                        None, repeat_of, first and first[0]) else None
+                    if text_key:
+                        first_text.setdefault(text_key, shown_id)
+                    declined = st == "countered_back" and m.correlation_id in declined_q
+                    status = ("Counter-offer declined by the partner · decide again" if declined
+                              else CP_STATUS.get(st) if decided or settled_with else None)
                     msg.update(id=shown_id, task="cert_query" if channel == "cert" else "query",
                                question={"key": key, "open": key in self.open_q, "unknown": False,
-                                         "decidable": st == "open" and not repeat_of and not frozen,
-                                         "repeatOf": repeat_of,
-                                         "decided": CP_STATUS.get(st) if decided else None,
+                                         "decidable": (st == "open" and not repeat_of or declined) and not frozen,
+                                         "declined": declined and not frozen,
+                                         "repeatOf": repeat_of or settled_with, "askedBefore": asked_before,
+                                         "decided": status,
                                          "asked": 1 + len(self.repeats_of(shadow)) if st == "open" and not repeat_of else 1},
                                hints=hints.get(m.correlation_id) or [])
                     q_ids[m.correlation_id] = msg["id"]
@@ -307,6 +330,13 @@ class Pair:
                     "convs": [{"id": f"{self.h.cr_id}:{o}", "bank": self.neg.names.get(o, o)} for o in others]})
         return out
 
+    def cflow_id(self) -> str | None:
+        """The latest attempt's certification flow, for the links to Explorer and A2A traffic."""
+        from app.models.phase_c import CertRun
+        return self.db.scalar(select(CertRun.cflow_id).where(
+            CertRun.change_request_id == self.h.cr_id, CertRun.partner_id == self.h.partner_id,
+            CertRun.cflow_id.is_not(None)).order_by(CertRun.run_number.desc()).limit(1))
+
     def channels(self) -> list[str]:
         kinds = set(self.kind_of.values())
         ch = []
@@ -321,7 +351,7 @@ class Pair:
     def conversation(self) -> dict:
         h = self.h
         return {"id": f"{h.cr_id}:{h.partner_id}", "crId": h.cr_id, "bankId": h.partner_id, "bank": h.partner_name,
-                "orgId": h.org_id, "crTitle": h.cr_title, "status": h.status, "cflowId": None,
+                "orgId": h.org_id, "crTitle": h.cr_title, "status": h.status, "cflowId": self.cflow_id(),
                 "channels": self.channels(), "messages": self.messages()}
 
 
@@ -343,7 +373,8 @@ def said(msgs: list[dict]) -> list[dict]:
 
 
 def has_open(msgs: list[dict]) -> bool:
-    return any((m.get("question") or {}).get("open") or (m.get("card") or {}).get("open") for m in msgs)
+    return any((m.get("question") or {}).get("open") or (m.get("question") or {}).get("declined")
+               or (m.get("card") or {}).get("open") for m in msgs)
 
 
 def waiting(msgs: list[dict]) -> bool:
@@ -384,7 +415,8 @@ SORTS = {
 
 
 def _partner_type(types: list) -> str:
-    return (types or ["participant"])[0] if isinstance(types, list) else str(types)
+    from app.services.cert_console_partners import partner_type_of
+    return partner_type_of(types)
 
 
 def list_conversations(db: Session, change_ids: list[str], f: dict) -> dict:
@@ -449,6 +481,9 @@ def reply_plan(p: Pair, channel: str, reply_to: str | None) -> dict:
         _, ch, corr = reply_to.split(":", 2)
         return {"kind": ch, "correlation_id": corr}
     card = (target or {}).get("card") or {}
+    if card.get("type") == "request" and p.neg.stage() == "frozen":
+        # Nothing can change the kit after the freeze, but the partner can still be told something.
+        return {"kind": THREAD_KIND.get(channel, "general"), "note": True}
     if card.get("type") == "request":
         raise Refused("Choose Accept, Counter-offer or Reject to settle this request")
     if card.get("type") == "blocker":

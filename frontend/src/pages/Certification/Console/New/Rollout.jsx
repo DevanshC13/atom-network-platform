@@ -163,7 +163,7 @@ export function RolloutChange() {
         ['kit', 'Kit & versions'],
       ]} />
       {s.tab === 'partners' && <PartnersTab r={r} s={s} set={set} onRefresh={refresh} />}
-      {s.tab === 'negotiation' && <NegotiationTab r={r} view={s.view || 'decisions'} onView={(view) => set({ view })} onOpenBank={(bankId) => nav(messagesPath(crId, bankId))} />}
+      {s.tab === 'negotiation' && <NegotiationTab r={r} view={s.view || 'decisions'} onView={(view) => set({ view })} onOpenBank={(bankId, msgId) => nav(messagesPath(crId, bankId, msgId))} />}
       {s.tab === 'kit' && <KitTab r={r} onGoNegotiation={() => set({ tab: 'negotiation', view: '' })} />}
     </div>
   )

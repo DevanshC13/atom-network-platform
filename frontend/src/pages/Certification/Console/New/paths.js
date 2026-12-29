@@ -34,7 +34,7 @@ export const addPartnersPath = (crId) => `${ROLLOUT}/${crId}/communicate?add=1`
 export const negotiationPath = (crId) => `${ROLLOUT}/${crId}?tab=negotiation`
 /** The change's conversations waiting for an answer or a decision. */
 export const waitingMessagesPath = (crId) => `${BASE}/messages?mcr=${crId}&mw=1`
-export const messagesPath = (crId, bankId) => `${BASE}/messages?c=${crId}:${bankId}`
+export const messagesPath = (crId, bankId, msgId) => `${BASE}/messages?c=${crId}:${bankId}${msgId ? `&m=${encodeURIComponent(msgId)}` : ''}`
 
 /**
  * Buckets for "Explorer › By change" (PLAIN_STATUS.stage → label + crRollup key).

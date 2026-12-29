@@ -46,8 +46,10 @@ def target_cp(p: Pair, reply_to: str | None) -> CounterProposal:
         if question.get("repeatOf"):
             raise Refused("This repeats an earlier message — decide that one and both are settled")
         corr = reply_to.split(":", 2)[2]
+        # After the partner declines a counter-offer, its ask (countered back) is settled again.
+        want = CounterProposalStatus.COUNTERED_BACK if question.get("declined") else CounterProposalStatus.OPEN
         cp = next((c for c in p.neg.all_cps if c.partner_id == p.h.partner_id and ro.is_chat_shadow(c)
-                   and c.status == CounterProposalStatus.OPEN and _query_id(c) == corr), None)
+                   and c.status == want and _query_id(c) == corr), None)
         if cp is None:
             raise Refused("This message has no open request to decide — reply to it instead")
         return cp
@@ -109,6 +111,9 @@ async def decide(db: Session, p: Pair, reply_to: str | None, verdict: str, text:
     if p.neg.stage() == "frozen":
         raise Refused("The negotiation is frozen: nothing can change the kit now. Reply to answer instead")
     cp = target_cp(p, reply_to)
+    if cp.status == CounterProposalStatus.COUNTERED_BACK:
+        cp.status = CounterProposalStatus.OPEN  # reopened: the partner declined the counter-offer
+        db.flush()
     extra = repeats(p, cp)
     cr_id, pid = p.h.cr_id, p.h.partner_id
     qids = {q for q in [_query_id(cp)] + [_query_id(c) for c in extra] if q}

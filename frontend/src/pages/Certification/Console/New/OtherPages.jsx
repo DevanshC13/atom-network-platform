@@ -56,7 +56,7 @@ export function MessagesPage() {
           onOpen={(row, o) => set({ ...keep, c: row.id }, { push: !o?.replace })} />
       </div>
       <div style={{ ...panel, display: 'flex', flexDirection: 'column', minHeight: 0 }}>
-        {!id ? <div style={{ margin: 'auto' }}><Empty bare title="Pick a conversation">Everything you and a bank have said about one change — negotiation, blockers, certification and the agent-to-agent (A2A) messages — in one place.{!LIVE && ' Atom suggests replies from the change’s kit, its BRD, the decisions made so far and the whole knowledge base.'}</Empty></div>
+        {!id ? <div style={{ margin: 'auto' }}><Empty bare title="Pick a conversation">Everything you and a bank have said about one change — negotiation, blockers, certification and the agent-to-agent (A2A) messages — in one place. Atom suggests replies from the kit you sent, the decisions made so far and the knowledge base.</Empty></div>
           : conv.error ? <Empty bare title="Conversation not found">{conv.error.message}</Empty>
           : !d ? <span className="skeleton" style={{ width: '50%', height: 14 }} /> : (
           <>
@@ -69,7 +69,7 @@ export function MessagesPage() {
                 {d.cflowId && <Link to={xp(p.cert(d.cflowId))} style={{ display: 'inline-flex', gap: 5, alignItems: 'center' }}><FolderTree size={13} />Open in Explorer</Link>}
               </span>
             </div>
-            <Conversation key={id} id={id} height="fill" onDecide={(crId) => nav(negotiationPath(crId))} />
+            <Conversation key={id} id={id} focus={s.m} height="fill" onDecide={(crId) => nav(negotiationPath(crId))} />
           </>
         )}
       </div>

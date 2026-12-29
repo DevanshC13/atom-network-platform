@@ -34,6 +34,7 @@ def calls(monkeypatch):
     monkeypatch.setattr(retrieval, "retrieve", fake_retrieve)
     monkeypatch.setattr(rs, "call_llm_structured", fake_llm)
     monkeypatch.setattr(rs, "searched", lambda db, cr, name: "everything")
+    monkeypatch.setattr(rs, "kit_passages", lambda db, cr, message: list(seen.get("kit", [])))
     monkeypatch.setattr(rs, "_describe", lambda db, rows, cr, pid: [
         {"id": r["source_file"], "label": r["source_file"], "where": "w", "excerpt": r["content"][:20]} for r in rows])
     return seen
@@ -146,7 +147,7 @@ def test_sources_say_where_they_come_from(monkeypatch):
     assert (nm["label"], nm["where"], nm["excerpt"]) == ("Earlier answer · 2026-12-01", "This conversation", "Five.")
     assert (cr["label"], cr["where"]) == ("tsd.md", "This change")
     assert (kb["label"], kb["where"], kb["id"]) == ("Retry policy", "Knowledge base", "kb/retry.md")
-    assert rs.searched(db, "cr-1", "Olive") == ("this change’s documents (1), the earlier conversation with Olive, "
+    assert rs.searched(db, "cr-1", "Olive") == ("the kit you sent, decisions already made, this change’s documents (1), the earlier conversation with Olive, "
                                                 "and the shared knowledge base (1 document)")
 
 
@@ -180,3 +181,55 @@ def test_only_passages_close_in_meaning_or_sharing_a_rare_term_reach_the_model(c
     calls["rows"] = [calls["rows"][0]]
     assert _suggest(message="Can we move the kickoff?")["notFound"] is True
     assert calls["llm"] == [], "unrelated passages alone: not found, no model call"
+
+
+def test_kit_paragraphs_and_earlier_decisions_are_passages(calls):
+    calls["rows"] = []
+    calls["kit"] = [({"id": "kit:d1", "label": "Product doc", "where": "Kit v2", "excerpt": "Webhook retries"},
+                     "Webhook retries happen five times with exponential backoff.")]
+    calls["answer"] = {"not_found": False, "suggestions": [{"text": "Five, with backoff.", "sources": [1]}]}
+    out = _suggest()
+    assert out["suggestions"][0]["sources"][0]["where"] == "Kit v2"
+    assert "exponential backoff" in calls["llm"][0]["user"]
+
+
+def test_a_model_that_takes_too_long_is_reported(calls, monkeypatch):
+    async def slow(*a, **kw):
+        await asyncio.sleep(5)
+    monkeypatch.setattr(rs, "call_llm_structured", slow)
+    monkeypatch.setattr(rs, "TIMEOUT_S", 0.05)
+    with pytest.raises(rs.SuggestionsUnavailable, match="No suggestions after"):
+        _suggest()
+
+
+def test_kit_passages_match_on_shared_terms():
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    from sqlalchemy.pool import StaticPool
+
+    from app.core.database import Base
+    from app.models.change_request import ChangeRequest
+    from app.models.phase_c import CounterProposal, CounterProposalStatus
+    from app.models.product_kit import ProductKitDocType, ProductKitDocument
+    engine = create_engine("sqlite://", poolclass=StaticPool, connect_args={"check_same_thread": False})
+    Base.metadata.create_all(engine, tables=[t.__table__ for t in (ChangeRequest, ProductKitDocument, CounterProposal)])
+    db = sessionmaker(bind=engine)()
+    db.add(ChangeRequest(id="cr-1", initial_prompt="x", created_by="u", negotiation_version=2))
+    db.add_all([
+        ProductKitDocument(id="old", change_request_id="cr-1", doc_type=ProductKitDocType.PRODUCT_DOC, negotiation_version=1,
+                           content="Webhook retries happen three times, superseded by version two."),
+        ProductKitDocument(id="cur", change_request_id="cr-1", doc_type=ProductKitDocType.PRODUCT_DOC, negotiation_version=2,
+                           content="Intro paragraph about settlement windows and cutoffs.\n\n"
+                                   "Webhook retries happen five times with exponential backoff."),
+        CounterProposal(id="c1", change_request_id="cr-1", partner_id="p-1", assignment_id="a1", counter_proposal_id="x1",
+                        status=CounterProposalStatus.ACCEPTED, justification="Allow more webhook retries",
+                        resolution_text="Accepted: retries raised to five"),
+        CounterProposal(id="c2", change_request_id="cr-1", partner_id="p-1", assignment_id="a1", counter_proposal_id="x2",
+                        status=CounterProposalStatus.OPEN, justification="webhook retries again", resolution_text=None),
+    ])
+    db.commit()
+    got = rs.kit_passages(db, "cr-1", "How many webhook retries are there?")
+    ids = [s["id"] for s, _ in got]
+    assert ids[0] in ("kit:cur", "cp:c1") and set(ids) == {"kit:cur", "cp:c1"}
+    assert all("three times" not in t and "settlement" not in t for _, t in got)
+    assert rs.kit_passages(db, "cr-1", "hi") == []
