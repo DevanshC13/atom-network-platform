@@ -55,8 +55,7 @@ function Shell({ children }) {
   const cert = useQuery({ queryKey: ['pv', 'cert', cflowId], queryFn: () => getCert(cflowId), enabled: !!cflowId })
   const c = cflowId ? cert.data : null
   const heading = c ? c.bank : page.title
-  const sub = c ? `Certification on ${c.crTitle} · ${c.orgId}`
-    : LIVE && page.path === '/test-cases' ? 'Sample test cases (built-in mock library — the live library is not wired yet) — read-only' : page.sub
+  const sub = c ? `Certification on ${c.crTitle} · ${c.orgId}` : page.sub
   // Moving to another page (not a filter or tab change) puts focus on its heading, so a keyboard or screen-reader user starts at the top of the new page.
   const h1Ref = useRef(null)
   const shownTitle = useRef(page.title)
@@ -88,7 +87,7 @@ function Shell({ children }) {
             <h1 ref={h1Ref} tabIndex={-1} style={{ margin: 0, fontSize: 20, fontWeight: 700, outline: 'none' }}>{heading}</h1>
             {LIVE ? <Pill color={C.green} title="Reading and writing the real backend">Live</Pill> : <Pill color={C.amber}>Mock data</Pill>}
             {!LIVE_FORCED && <button type="button" onClick={toggleLive}
-              title={LIVE ? 'Go back to the built-in mock data' : 'Use the real backend: Partner rollout, Messages, Dashboard, Explorer and certifications with their attempts. Parts not connected yet say so.'}
+              title={LIVE ? 'Go back to the built-in mock data' : 'Use the real backend for every page. Only agent-message hops per transaction (recorded by the precert switch) stay empty.'}
               style={{ background: 'none', border: 0, padding: 0, cursor: 'pointer', fontSize: 12, color: 'var(--accent)', textDecoration: 'underline', textUnderlineOffset: 2 }}>
               {LIVE ? 'Use mock data' : 'Use live data'}
             </button>}

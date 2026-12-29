@@ -35,15 +35,15 @@ export default function TestCaseList({ onOpen, selected, compact = false }) {
   return (
     <div style={{ display: 'grid', gap: 10 }}>
       {LIVE && (
-        <div role="note" style={{ fontSize: 12, padding: '7px 12px', borderRadius: 8, border: '1px solid var(--border)', background: 'var(--pv-band)', color: 'var(--text-secondary)' }}>
-          <b>Sample data.</b> This is the built-in mock test-case library, not the test database’s — the live library isn’t wired yet.
+        <div role="note" style={{ fontSize: 12, color: 'var(--text-secondary)' }}>
+          The cases in the published cert workbooks of your changes.
         </div>
       )}
       <div style={{ display: 'flex', gap: 8, flexWrap: 'wrap', alignItems: 'center' }}>
         <SearchInput label="Search test cases" width={260} placeholder="Search case id or description…" value={s.tq || ''} onChange={v => set({ tq: v })} />
         <Select aria-label="Test group" style={{ width: 200 }} value={s.tgroup || ''} onChange={e => set({ tgroup: e.target.value })}
           options={[{ value: '', label: `All test groups (${groups.data?.length || 53})` }, ...(groups.data || []).map(g => ({ value: g.group, label: `${g.group} (${g.count})` }))]} />
-        <Select aria-label="API" style={{ width: 170 }} value={s.tapi || ''} onChange={e => set({ tapi: e.target.value })} options={[{ value: '', label: 'All APIs' }, ...API_NAMES]} />
+        <Select aria-label="API" style={{ width: 170 }} value={s.tapi || ''} onChange={e => set({ tapi: e.target.value })} options={[{ value: '', label: 'All APIs' }, ...(data?.apis || API_NAMES)]} />
         {!compact && <>
           <Select aria-label="Started by" style={{ width: 140 }} value={s.tinit || ''} onChange={e => set({ tinit: e.target.value })} options={[{ value: '', label: 'Started by: any' }, { value: 'AUTHORITY', label: AUTHORITY }, { value: 'BANK', label: 'Bank' }]} />
           <Select aria-label="Type" style={{ width: 130 }} value={s.ttype || ''} onChange={e => set({ ttype: e.target.value })} options={[{ value: '', label: 'Any type' }, { value: 'POSITIVE', label: 'Positive' }, { value: 'NEGATIVE', label: 'Negative' }]} />

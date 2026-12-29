@@ -20,11 +20,16 @@ const SORTS = {
 }
 
 /** @param f q, stage (rollout stage key), needs (has open items), sort, desc, page, pageSize */
-export async function listChanges({ q = '', stage = '', needs = false, sort = 'released', desc = false, page = 1, pageSize = 25 } = {}) {
+export async function listChanges(f = {}) {
   const [crs, ros] = await Promise.all([listCrs({ pageSize: 100 }), listRollouts({ pageSize: 100 })])
-  const cert = new Map(crs.items.map(c => [c.id, c]))
+  return combineChanges(crs.items, ros.items, f)
+}
+
+/** One row per change from its certification roll-up and its rollout row; shared with ../live/explorerLive.js. */
+export function combineChanges(crItems, rolloutItems, { q = '', stage = '', needs = false, sort = 'released', desc = false, page = 1, pageSize = 25 } = {}) {
+  const cert = new Map(crItems.map(c => [c.id, c]))
   const n = norm(q).trim()
-  let rows = ros.items.map(r => {
+  let rows = rolloutItems.map(r => {
     const c = cert.get(r.crId)
     return {
       id: r.crId, title: r.title, releasedAt: r.releasedAt,
@@ -45,7 +50,7 @@ export async function listChanges({ q = '', stage = '', needs = false, sort = 'r
 }
 
 /** Every change's title, for the "On change" filter. */
-export async function changeOptions() {
-  const r = await listChanges({ sort: 'title', pageSize: 100 })
+export async function changeOptions(list = listChanges) {
+  const r = await list({ sort: 'title', pageSize: 100 })
   return r.items.map(c => ({ id: c.id, title: c.title, banks: c.banks }))
 }

@@ -27,7 +27,7 @@ const PRINT_CSS = `
 
 const paper = { color: '#111', fontFamily: '"Times New Roman", Georgia, serif', fontSize: 12.5, lineHeight: 1.45 }
 const cell = { border: '1px solid #555', padding: '4px 6px', verticalAlign: 'top', textAlign: 'left' }
-const STATUS_TXT = { passed: 'Passed', failed: 'Failed', waived: 'Accepted exception', pending: 'Not run yet', running: 'Not run yet' }
+const STATUS_TXT = { passed: 'Passed', failed: 'Failed', waived: 'Accepted exception', pending: 'Not run yet', running: 'Not run yet', unreported: 'Not reported by the partner' }
 
 function ReviewReport({ d }) {
   return (

@@ -5,9 +5,9 @@
  * Live implementation of ../previewApi. Same names, arguments and return shapes as ../mock/previewApi.js.
  * Reads come from /api/cert-console (backend/app/services/cert_console_certs.py).
  *
- * Live: the certification list, each certification's header, its attempts, and starting an attempt.
- * Not connected yet: test cases, transactions, A2A traffic per certification, reports and activity.
- * Those return empty here (NOT_CONNECTED), so a live certification never shows sample rows.
+ * Live: certifications, attempts, cases, AI checks, accepted exceptions, transactions, A2A traffic,
+ * reports, sign-off and activity. Not connected: Txn-over-A2A hops (precert only) and the bank's setup
+ * approval (applied automatically). Those return empty, so a live certification never shows sample rows.
  */
 import api from './http'
 
@@ -51,16 +51,49 @@ export async function searchAll({ q = '' } = {}) {
 // ── Not connected yet ───────────────────────────────────────────────────────
 export const NOT_CONNECTED = true
 const none = (pageSize = 25) => Promise.resolve({ items: [], total: 0, page: 1, pageSize })
-export const listCases = () => none(100)
-export const listGroups = () => Promise.resolve([])
-export const listTxns = () => none()
+// Cases, AI checks and accepted exceptions (backend/app/api/cert_console_cases.py).
+export const listCases = (cflowId, f = {}) => get(`${cert(cflowId)}/cases`, f)
+export const listGroups = (cflowId, f = {}) => get(`${cert(cflowId)}/groups`, f)
+export const getCaseEvidence = (cflowId, caseName, round) => get(`${cert(cflowId)}/cases/${enc(caseName)}/evidence`, { round })
+export const decideTriage = (cflowId, caseName, round, { decision, verdict, reason }) =>
+  post(`${cert(cflowId)}/cases/${enc(caseName)}/triage`, { round: round ? Number(round) : null, decision, verdict, reason })
+export const decideTriageBulk = (cflowId, round, { preview = false } = {}) => preview
+  ? get(`${cert(cflowId)}/triage/confirm-all`, { round })
+  : post(`${cert(cflowId)}/triage/confirm-all`, { round: round ? Number(round) : null })
+export const requestWaiver = (cflowId, caseName, round, reason) =>
+  post(`${cert(cflowId)}/cases/${enc(caseName)}/waiver`, { round: round ? Number(round) : null, reason })
+export const decideWaiver = (cflowId, caseName, _round, { decision, reason }) =>
+  post(`${cert(cflowId)}/cases/${enc(caseName)}/waiver/decide`, { decision: decision === 'reject' ? 'reject' : 'approve', reason: reason || null })
+// Transactions, A2A traffic, activity, reports and sign-off (backend/app/api/cert_console_cases.py).
+export const listTxns = (cflowId, f = {}) => get(`${cert(cflowId)}/txns`, f)
+// Txn-over-A2A hops are recorded by the precert switch only; the simulator pack has none.
 export const listHops = () => none()
-export const listA2ALogs = () => Promise.resolve({ items: [], total: 0, page: 1, pageSize: 25,
-  stats: { total: 0, inbound: 0, outbound: 0, failed: 0 }, counts: { all: 0, txn: 0, control: 0 }, taskTypes: [] })
-export const listActivity = () => Promise.resolve({ items: [], nextCursor: null })
-export const listReports = () => Promise.resolve({ reports: [], signoff: { ready: false, blocked: false, sentAt: null } })
+export const listA2ALogs = (cflowId, f = {}) => get(`${cert(cflowId)}/a2a`, f)
+export const listActivity = (f = {}) => get('/activity', f)
+export const listReports = (cflowId) => get(`${cert(cflowId)}/reports`)
+export const getReport = (kind, cflowId, pack, round) => get(`${cert(cflowId)}/reports/${enc(kind)}`, { pack, round })
+export async function downloadSignoff(cflowId) {
+  const r = await api.get(`/cert-console${cert(cflowId)}/signoff.docx`, { responseType: 'blob' })
+  const name = /filename="([^"]+)"/.exec(r.headers['content-disposition'] || '')?.[1] || 'signoff.docx'
+  const a = document.createElement('a')
+  a.href = URL.createObjectURL(r.data)
+  a.download = name
+  a.click()
+  setTimeout(() => URL.revokeObjectURL(a.href), 2000)
+}
+/** Sign-off = approve for production (admin). The partner was sent the sign-off when the attempt certified. */
+export function sendSignoff(cflowId) {
+  const [crId, partnerId] = String(cflowId).split(':')
+  return api.post(`/changes/${enc(crId)}/partners/${enc(partnerId)}/approve-for-production`, { reason: 'Signed off in the certification console' })
+    .then(() => ({ ok: true }))
+}
+// The setup approval (cert_config_submission) is applied automatically in live: no config to decide.
 export const getConversation = () => Promise.resolve({ items: [], config: null })
-export const resolveBlock = () => Promise.reject(new Error('Resolve the blocker in the partner’s conversation (Messages).'))
+export const resolveBlock = (cflowId, _by, reason) => post(`${cert(cflowId)}/unblock`, { reason })
+// Test-case library: the published cert workbooks of your changes.
+export const listTestCases = (f = {}) => get('/testcases', f)
+export const getTestCase = (name) => get(`/testcases/${enc(name)}`)
+export const listGroupOptions = () => get('/testcases/groups')
 
 /** Resend one logged A2A message (admin only on the backend). */
 export const resendA2ALog = (_cflowId, id) => api.post(`/admin/a2a-logs/${enc(id)}/resend`).then(() => ({ ok: true }))

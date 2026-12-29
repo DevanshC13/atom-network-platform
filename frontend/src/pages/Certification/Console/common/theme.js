@@ -69,6 +69,7 @@ export const CASE_STATUS = {
   failed:  { label: 'Failed',  color: C.red,    icon: XCircle },
   waived:  { label: 'Accepted exception', color: C.purple, icon: ShieldOff },
   pending: { label: 'Not run yet', color: C.grey, icon: Circle },
+  unreported: { label: 'Not reported', color: C.amber, icon: Circle },
   running: { label: 'Running', color: C.blue,   icon: Loader },
 }
 

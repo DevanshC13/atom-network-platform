@@ -54,13 +54,13 @@ function BulkConfirm({ cflowId, round }) {
   if (!canOperate || !n) return null
   return asking ? (
     <span style={{ display: 'inline-flex', gap: 6, alignItems: 'center', fontSize: 12, flexWrap: 'wrap' }}>
-      Confirm {plural(n, 'AI check')} the AI is ≥ {BULK_MIN * 100}% sure of?
+      {LIVE ? `Confirm the AI’s cause on ${plural(n, 'failed case')}?` : `Confirm ${plural(n, 'AI check')} the AI is ≥ ${BULK_MIN * 100}% sure of?`}
       <Btn size="sm" variant="primary" disabled={run.isPending} onClick={() => run.mutate()}>Confirm {n}</Btn>
       <Btn size="sm" variant="ghost" onClick={() => setAsking(false)}>Cancel</Btn>
       {names.length > 0 && <span data-testid="bulk-cases" style={{ flexBasis: '100%', color: 'var(--text-secondary)', fontFamily: 'ui-monospace, monospace', fontSize: 11.5 }}>{names.join(', ')}</span>}
       {run.error && <span style={{ flexBasis: '100%', color: 'var(--danger)' }}>{run.error.message}</span>}
     </span>
-  ) : <Btn size="sm" onClick={() => setAsking(true)}>Confirm {plural(n, 'AI check')} ≥ {BULK_MIN * 100}% confident</Btn>
+  ) : <Btn size="sm" onClick={() => setAsking(true)}>{LIVE ? `Confirm all ${plural(n, 'AI check')}` : `Confirm ${plural(n, 'AI check')} ≥ ${BULK_MIN * 100}% confident`}</Btn>
 }
 
 function ResultsRoot({ c, round }) {
@@ -79,7 +79,7 @@ function ResultsRoot({ c, round }) {
   })
   return (
     <div>
-      <Section title="Cases that need a decision" right={todo.data && <span style={{ display: 'inline-flex', gap: 12, alignItems: 'center' }}>{!LIVE && <BulkConfirm cflowId={c.cflowId} round={round} />}<span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{todo.data.total > todo.data.items.length ? `${todo.data.items.length} of ${todo.data.total}` : ''}</span></span>}>
+      <Section title="Cases that need a decision" right={todo.data && <span style={{ display: 'inline-flex', gap: 12, alignItems: 'center' }}><BulkConfirm cflowId={c.cflowId} round={round} /><span style={{ fontSize: 11, color: 'var(--text-muted)' }}>{todo.data.total > todo.data.items.length ? `${todo.data.items.length} of ${todo.data.total}` : ''}</span></span>}>
         {!todo.data ? <span className="skeleton" style={{ width: '40%', height: 14 }} />
           : !todo.data.total ? <div style={{ fontSize: 12, color: 'var(--text-muted)' }}>Nothing to decide in this round. Failed cases show up here when the AI check or an exception needs a person.</div>
             : (
@@ -128,18 +128,13 @@ function ResultsRoot({ c, round }) {
   )
 }
 
-/** Live mode: what on this page is not read from the server yet. */
-function NotConnected() {
-  return <div style={{ margin: '12px 0', fontSize: 11.5, color: 'var(--text-muted)' }}>Not connected yet: test cases, transactions, A2A traffic, reports and activity for a certification. Those tabs stay empty in live mode.</div>
-}
-
 /** The Run chips, when there is more than one attempt. Rounds are switched in the Test results card. */
 function RunChips({ c, onTab }) {
   const [s, set] = useUrlState({})
   const { data: runs } = useQuery({ queryKey: ['pv', 'runs', c.cflowId], queryFn: () => listRuns(c.cflowId) })
   const current = Number(s.run) || c.attempt
   const picked = runs?.find(r => r.runNumber === current)
-  if (!(runs?.length > 1)) return LIVE ? <NotConnected /> : <div style={{ height: 12 }} />
+  if (!(runs?.length > 1)) return <div style={{ height: 12 }} />
   return (
     <div style={{ display: 'grid', gap: 8, margin: '12px 0' }}>
       {(
@@ -162,7 +157,6 @@ function RunChips({ c, onTab }) {
           </span>}
         </div>
       )}
-      {LIVE && <NotConnected />}
       {!LIVE && picked && picked.runNumber !== c.attempt && (
         <div style={{ fontSize: 11.5, color: 'var(--text-muted)' }}>Mock data: the tabs below show the latest attempt’s detail; an earlier attempt’s summary is shown above.</div>
       )}

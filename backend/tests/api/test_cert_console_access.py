@@ -118,3 +118,51 @@ def test_a_nul_byte_in_a_change_id_is_a_404_not_a_500():
     finally:
         change_access._resolve_user = orig
     assert e.value.status_code == 404
+
+
+def _cases_client(db, role):
+    from app.api import cert_console_cases
+    c = _client(db, role)
+    c.app.include_router(cert_console_cases.router, prefix="/api")
+    return c
+
+
+def test_case_decisions_need_a_workflow_role_and_cases_are_bounded(db):
+    from app.models.phase_c import CertRun, CertTestResult
+    db.add(CertRun(id="r1", change_request_id=CID, partner_id=P1, run_number=1, total=1, passed=0, failed=1,
+                   status="completed", authority_mode="simulator", partner_mode="simulator"))
+    db.add(CertTestResult(id="t1", cert_run_id="r1", test_case_id="TC_A_01", direction="authority_to_partner",
+                          status="fail"))
+    db.commit()
+    base = f"/api/cert-console/certs/{CID}:{P1}"
+    viewer = _cases_client(db, "tech_lead")
+    assert viewer.get(f"{base}/cases").json()["items"][0]["status"] == "failed"
+    assert viewer.get(f"{base}/cases?pageSize=500").status_code == 422
+    assert viewer.get(f"{base}/cases?round=3").status_code == 422
+    assert viewer.get(f"{base}/cases/NOPE/evidence").status_code == 404
+    assert viewer.post(f"{base}/cases/TC_A_01/waiver", json={"reason": "x"}).status_code == 403
+    assert viewer.get(f"{base}/triage/confirm-all").json()["n"] == 0
+    assert viewer.post(f"{base}/triage/confirm-all", json={}).status_code == 403
+    admin = _cases_client(db, "admin")
+    assert admin.post(f"{base}/cases/TC_A_01/waiver", json={"reason": "x" * 5000}).status_code == 422
+    assert admin.post(f"{base}/cases/TC_A_01/waiver", json={"reason": "Not offered"}).status_code == 200
+    assert admin.post(f"{base}/cases/TC_A_01/waiver/decide", json={"decision": "reject"}).status_code == 422
+    assert admin.post(f"{base}/cases/TC_A_01/triage", json={"decision": "accept"}).status_code == 409
+
+
+def test_unblock_needs_a_reason_and_a_workflow_role_and_reports_are_bounded(db):
+    from app.models.phase_c import ChangePartnerAssignment
+    a = db.get(ChangePartnerAssignment, "a-1")
+    a.blocked_at, a.blocked_reason = datetime(2026, 12, 2, tzinfo=timezone.utc), "Expired certificate"
+    db.commit()
+    base = f"/api/cert-console/certs/{CID}:{P1}"
+    viewer, admin = _cases_client(db, "tech_lead"), _cases_client(db, "admin")
+    assert viewer.post(f"{base}/unblock", json={"reason": "Renewed"}).status_code == 403
+    assert admin.post(f"{base}/unblock", json={"reason": ""}).status_code == 422
+    assert admin.post(f"{base}/unblock", json={"reason": "Renewed"}).status_code == 200
+    assert admin.post(f"{base}/unblock", json={"reason": "Renewed"}).status_code == 409
+    assert viewer.get(f"{base}/reports").json()["reports"] == []
+    assert viewer.get(f"{base}/reports/summary?pack=x&round=1").status_code == 422
+    assert viewer.get(f"{base}/reports/final?pack=x&round=1").status_code == 404
+    assert viewer.get(f"{base}/signoff.docx").status_code == 409
+    assert viewer.get(f"{base}/a2a?kind=bogus").status_code == 422

@@ -312,8 +312,10 @@ def list_attention(db: DbDep, user: CurrentUser, kind: str = "", cr: str = "", b
 
 @router.get("/certs/{cid}")
 def get_cert(cid: Id, db: DbDep, user: CurrentUser):
+    from app.services import cert_console_cases as cases
     from app.services import cert_console_certs as cc
-    return cc.get_cert(db, _cert(db, user, cid), _now())
+    f = _cert(db, user, cid)
+    return {**cc.get_cert(db, f, _now()), "packs": cases.packs_of(cases.case_rows(db, f))}
 
 
 @router.get("/certs/{cid}/runs")

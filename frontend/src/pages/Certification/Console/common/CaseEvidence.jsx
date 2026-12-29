@@ -17,7 +17,6 @@ import { Pill, CaseStatus, Mono, Tabs, KV, Empty } from './ui'
 import { TriagePill, WaiverPill, HopState } from './bits'
 import { TriageDecision, ExceptionPanel } from './CaseDecisions'
 import { C, fmtDate, fmtMs, ROUNDS } from './theme'
-import { LIVE } from './source'
 import { AUTHORITY } from './terms'
 
 const mono = { fontFamily: 'ui-monospace, SFMono-Regular, Menlo, Consolas, monospace' }
@@ -102,10 +101,8 @@ export function CaseTxn({ ev, height }) {
 export function CaseAbout({ name, about }) {
   const lib = useQuery({ queryKey: ['pv', 'testcase', name], queryFn: () => getTestCase(name), enabled: !!name, retry: false })
   const data = lib.data || about
-  // The library is the mock one even in live, so a real case name is usually not in it.
-  const fromSample = LIVE && !!lib.data
   if (!data && lib.isLoading) return <span className="skeleton" style={{ width: '60%', height: 14 }} />
-  if (!data) return <Empty title="Not available">{name} isn’t in the test-case library{LIVE ? ' (the live library isn’t wired yet)' : ''}, so there is nothing to show about it here.</Empty>
+  if (!data) return <Empty title="Not available">{name} isn’t in the test-case library, so there is nothing to show about it here.</Empty>
   return (
     <div style={{ display: 'grid', gap: 14, fontSize: 12.5, lineHeight: 1.55 }}>
       <div style={{ display: 'grid', gridTemplateColumns: 'repeat(auto-fit, minmax(120px, 1fr))', gap: 12 }}>
@@ -121,7 +118,7 @@ export function CaseAbout({ name, about }) {
       <KV label="Steps"><span style={{ whiteSpace: 'pre-wrap' }}>{data.steps}</span></KV>
       {data.notes && <KV label="Notes">{data.notes}</KV>}
       {data.usedInPacks && <KV label="Used in test packs">{data.usedInPacks.join(', ') || 'Not in any current pack'}</KV>}
-      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>{fromSample ? 'Sample data from the built-in mock test-case library — the live library isn’t wired yet.' : 'Read-only. Test cases come from the test-case library and aren’t edited here.'}</div>
+      <div style={{ fontSize: 11, color: 'var(--text-muted)' }}>Read-only. Test cases come from the test-case library and aren’t edited here.</div>
     </div>
   )
 }

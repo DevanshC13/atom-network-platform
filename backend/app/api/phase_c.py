@@ -1832,7 +1832,6 @@ async def decide_cert_waiver(
 ):
     """Risk+Product decision on a cert waiver (§7.9). Updates the CertWaiver and
     sends cert_waiver_decision to the partner."""
-    from app.a2a_common import protocol as _proto
     from app.models.phase_c import CertWaiver
 
     w = db.scalars(
@@ -1844,37 +1843,15 @@ async def decide_cert_waiver(
     ).first()
     if not w:
         raise HTTPException(status_code=404, detail="Waiver not found")
-    if w.status != "requested":
-        raise HTTPException(status_code=400, detail=f"Waiver already {w.status}")
-    if body.decision not in ("granted", "rejected"):
-        raise HTTPException(status_code=400, detail="decision must be granted|rejected")
-
-    w.status = body.decision
-    w.conditions = body.conditions
-    w.valid_until = body.valid_until
-    w.decided_by = user.username
-    w.decided_at = utcnow()
-    db.commit()
-
-    partner = db.get(PartnerAgent, partner_id)
-    if partner:
-        # NOT migrated to PartnerChannel, deliberately. This is a
-        # certification-protocol message, not change communication.
-        # Routing it through the channel would drag certification
-        # vocabulary into the generic contract; folding it into
-        # CertificationHarness would widen that interface to suit one
-        # domain. It stays on the transport it belongs to.
-        await send_task_to_partner(
-            partner=partner,
-            task_type=_proto.A2ATaskType.CERT_WAIVER_DECISION,
-            payload={
-                "case_id": w.case_id, "decision": body.decision,
-                "conditions": body.conditions, "valid_until": body.valid_until,
-            },
-            db=db,
-            change_request_id=change_id,
-            cflow_id=w.cflow_id,
-        )
+    # The partner is told on the certification transport, NOT PartnerChannel: a
+    # certification-protocol message would drag certification vocabulary into the
+    # generic contract (see cert_console_cases.decide_waiver).
+    from app.services import cert_console_cases as cases
+    try:
+        await cases.decide_waiver(db, w, body.decision, user.username,
+                                  conditions=body.conditions, valid_until=body.valid_until)
+    except cases.Refused as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     logger.info("Cert waiver %s: case=%s by=%s", body.decision, w.case_id, user.username)
     return {"decided": body.decision, "case_id": w.case_id}
 
@@ -2583,9 +2560,11 @@ def approve_triage(change_id: str, partner_id: str, triage_id: str, body: Triage
     if not triage:
         raise HTTPException(status_code=404, detail="Triage not found")
 
-    if body.verdict != triage.ai_verdict.value:
-        triage.user_override = body.verdict
-    triage.final_verdict = body.verdict
+    from app.services import cert_console_cases as cases
+    try:
+        cases.set_triage(triage, body.verdict)
+    except cases.Refused as e:
+        raise HTTPException(status_code=400, detail=str(e)) from None
     db.commit()
 
     logger.info("Triage approved: id=%s verdict=%s by=%s", triage_id, body.verdict, user.username)
